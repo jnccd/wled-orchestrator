@@ -2,6 +2,16 @@ using Server.Helper;
 
 namespace Server.Services.DataStore.Types;
 
+/// <summary>
+/// What drives a group's segments. Screen groups are owned by the AmbilightCaptureServer, which writes their LED
+/// ranges itself; the orchestrator must then leave those segments completely alone.
+/// </summary>
+public enum GroupSource
+{
+    Theme,
+    Screen,
+}
+
 public class LedSegmentGroup(string Name, List<LedSegment> LedSegments, LedTheme.LedTheme? Theme, ColorRgb? DisplayColor)
 {
     public Guid Id { get; set; } = Guid.NewGuid();
@@ -9,6 +19,12 @@ public class LedSegmentGroup(string Name, List<LedSegment> LedSegments, LedTheme
     public string Name { get; set; } = Name;
     public List<LedSegment> LedSegments { get; } = LedSegments ?? [];
     public LedTheme.LedTheme? Theme { get; set; } = Theme;
+
+    /// <summary>
+    /// Theme = the updater paints this group. Screen = the capture server paints it; the updater neither sends
+    /// colours nor clears them, and never releases the device's realtime mode.
+    /// </summary>
+    public GroupSource Source { get; set; } = GroupSource.Theme;
 
     // Last settings this group used for each theme type, keyed by the JSON type discriminator
     // (e.g. "ledThemeDaylight"). Picking a type again in the editor restores them instead of

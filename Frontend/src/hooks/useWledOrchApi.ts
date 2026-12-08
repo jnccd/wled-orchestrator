@@ -70,6 +70,27 @@ export const renameGroup = (args: { groupId: string; newName: string }) =>
     })
     .then((res) => res.data);
 
+// Switches what drives the group. "Screen" hands its segments to the capture server: the updater stops
+// painting them, stops clearing them and never releases realtime on their device.
+export const putGroupSource = (args: {
+  groupId: string;
+  source: "Theme" | "Screen";
+}) =>
+  apiClient
+    .put(`/state/groups/${args.groupId}/source`, JSON.stringify(args.source), {
+      headers: { "Content-Type": "application/json" },
+    })
+    .then((res) => res.data);
+
+// Global: where the capture server listens. The orchestrator pushes the LED range to it on its own,
+// so this is the only address that has to be configured here.
+export const putCaptureServerUrl = (args: { url: string | null }) =>
+  apiClient
+    .put(`/state/captureserver`, JSON.stringify(args.url ?? ""), {
+      headers: { "Content-Type": "application/json" },
+    })
+    .then((res) => res.data);
+
 export const deleteGroup = (args: { groupId: string }) =>
   apiClient.delete(`/state/groups/${args.groupId}`).then((res) => res.data);
 

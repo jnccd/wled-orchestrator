@@ -1,4 +1,5 @@
 using Server.Services;
+using Server.Services.CaptureServer;
 namespace Server;
 
 public static class BackgroundServiceHook

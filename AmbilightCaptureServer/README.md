@@ -27,7 +27,7 @@ Design rationale, measurements and the full plan are in [docs/ambilight-capture.
 No config file needed - `--layout ring` generates a perimeter layout for N LEDs:
 
 ```powershell
-.\AmbilightCaptureServer\bin\Release\net8.0\AmbilightCaptureServer.exe --source gdi --layout ring --wled-leds 84 --sink wled --wled-host 192.168.1.20 --wled-start 0 --fps 30
+.\AmbilightCaptureServer\bin\Release\net8.0\AmbilightCaptureServer.exe --layout ring --wled-leds 84 --sink wled --wled-host 192.168.1.20 --wled-start 0
 ```
 
 `--wled-start`/`--wled-leds` address the LED range on that controller; `--ring-band 0.06` sets the band depth
@@ -47,15 +47,15 @@ dotnet build AmbilightCaptureServer -c Release
 Then:
 
 ```powershell
-curl http://127.0.0.1:7779/api/health
-curl http://127.0.0.1:7779/api/colors        # JSON, for humans
-curl http://127.0.0.1:7779/api/colors.bin    # 4 byte seq + N*3 bytes, for the orchestrator
+curl http://127.0.0.1:7800/api/health
+curl http://127.0.0.1:7800/api/colors        # JSON, for humans
+curl http://127.0.0.1:7800/api/colors.bin    # 4 byte seq + N*3 bytes, for the orchestrator
 ```
 
 Push a new zone table:
 
 ```powershell
-curl -X PUT http://127.0.0.1:7779/api/zones -H "Content-Type: application/json" -d "@zones.json"
+curl -X PUT http://127.0.0.1:7800/api/zones -H "Content-Type: application/json" -d "@zones.json"
 ```
 
 Drive a strip directly:
@@ -70,7 +70,7 @@ Drive a strip directly:
 to measure the pipeline and the only way to try a capture backend where binding a socket is not possible.
 
 ```powershell
-.\AmbilightCaptureServer\bin\Release\net8.0\AmbilightCaptureServer.exe --source dda --zones AmbilightCaptureServer\zones.example.json --selftest 5
+.\AmbilightCaptureServer\bin\Release\net8.0\AmbilightCaptureServer.exe --zones AmbilightCaptureServer\zones.example.json --selftest 5
 ```
 
 Output:

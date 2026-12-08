@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Server.Helper;
 using Server.Services.DataStore;
+using Server.Services.DataStore.Types;
 using Server.Services.LedTheme;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Png;
@@ -78,6 +79,34 @@ public class GroupController : ControllerBase
             // newTheme == null clears the theme; a group without a theme is a valid state (e.g. a
             // newly created group), and the theme editor already renders "None" for it.
             group.Theme = newTheme;
+
+            dataStore.Save();
+        }
+
+        return Results.Accepted();
+    }
+
+    /// <summary>
+    /// Switches what drives the group. Screen hands its segments over to the AmbilightCaptureServer: the updater
+    /// stops sending colours, stops clearing them, and never releases the device's realtime mode.
+    /// </summary>
+    [HttpPut("{groupId}/source")]
+    public IResult PutSource(
+        [FromServices] DataStoreService dataStore,
+        [Required] string groupId,
+        [FromBody] GroupSource source)
+    {
+        lock (dataStore.lockject)
+        {
+            var group = dataStore.Data.Groups.FirstOrDefault(x => x.Id == Guid.Parse(groupId));
+            if (group == null)
+                return Results.NotFound("The GroupId was not found in any groups!");
+
+            group.Source = source;
+
+            // A screen group must not also be painted by a theme, or both writers would drive the same LEDs.
+            if (source == GroupSource.Screen)
+                group.Theme = null;
 
             dataStore.Save();
         }

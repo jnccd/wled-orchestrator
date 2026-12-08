@@ -35,7 +35,11 @@ IFrameSource? TryOpen(Func<IFrameSource> factory, string name)
 source = options.Source.ToLowerInvariant() switch
 {
     "gdi" => TryOpen(() => new GdiFrameSource(), "gdi") ?? new SyntheticFrameSource(),
-    "dda" => TryOpen(() => new DdaFrameSource(options.Display), "dda") ?? new SyntheticFrameSource(),
+    // DDA is the default; when it is unavailable (no DXGI 1.2+, RDP session, another capturer holding the
+// output) step down to GDI before giving up on real pixels entirely.
+            "dda" => TryOpen(() => new DdaFrameSource(options.Display), "dda")
+                     ?? TryOpen(() => new GdiFrameSource(), "gdi (dda unavailable)")
+                     ?? new SyntheticFrameSource(),
     _ => new SyntheticFrameSource(),
 };
 
@@ -156,6 +160,12 @@ app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
 app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZones() }));
 
 // What the sampler actually uses (after black-bar remapping); the editor draws these as outlines.
+app.MapPost("/api/repaint", () =>
+{
+    pipeline.RequestRepaint();
+    return Results.Accepted();
+});
+
 app.MapGet("/api/effective-zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetEffectiveZones() }));
 
 // Output target and colour correction, both mutable at runtime so the orchestrator can steer this server.
@@ -296,8 +306,8 @@ namespace AmbilightCaptureServer
     internal sealed class CaptureOptions
     {
         public string Host { get; set; } = "127.0.0.1";
-        public int Port { get; set; } = 7779;
-        public string Source { get; set; } = "synthetic";
+        public int Port { get; set; } = 7800;
+        public string Source { get; set; } = "dda";
         public int Display { get; set; }
         public double Fps { get; set; } = 30;
         public string Sink { get; set; } = "none";

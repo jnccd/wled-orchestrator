@@ -46,6 +46,8 @@ public sealed class CapturePipeline : IDisposable
 
     int _ledCount;
     volatile ColorSettings _color = new();
+    volatile bool _repaintRequested;
+    Rgb[] _lastSent = [];
 
     // Black bars: detected at most once per second from a small luminance grid, only when enabled.
     BlackBarSettings _barSettings = new();
@@ -208,17 +210,26 @@ public sealed class CapturePipeline : IDisposable
                                     _ledFrame[led] = working[i];
                             }
 
-                            _sink.Send(_ledFrame);
+                            _lastSent = _ledFrame.ToArray();
+                        _sink.Send(_ledFrame);
                         }
                         else
                         {
+                            _lastSent = working.ToArray();
                             _sink.Send(working);
                         }
                         _frames++;
                         _lastFrameMs = (Stopwatch.GetTimestamp() - frameStart) * 1000.0 / Stopwatch.Frequency;
                         fpsWindowFrames++;
                     }
-                    else if (_source is DdaFrameSource dda)
+                    else if (_repaintRequested && _lastSent.Length > 0)
+            {
+                // No new frame, but the orchestrator asked for a repaint (it just wrote global brightness, which
+                // drops WLED out of live mode for a frame). Re-send what is already on the strip.
+                _sink.Send(_lastSent);
+                _repaintRequested = false;
+            }
+            else if (_source is DdaFrameSource dda)
                     {
                         _skippedNoContent = dda.SkippedNoContentFrames;
                     }
@@ -318,6 +329,9 @@ public sealed class CapturePipeline : IDisposable
     }
 
     public ColorSettings GetColorSettings() => _color;
+
+    /// <summary>Re-sends the last colours on the next tick, even if the screen produced no new frame.</summary>
+    public void RequestRepaint() => _repaintRequested = true;
 
     public void SetBlackBars(BlackBarSettings settings)
     {
