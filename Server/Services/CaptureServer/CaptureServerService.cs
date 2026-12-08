@@ -38,6 +38,8 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
     public void Start()
     {
+        Console.WriteLine("[capture] reconciler started");
+
         _ = Task.Run(async () =>
         {
             while (true)
@@ -79,7 +81,7 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
                 logger.WriteLine("[capture] no screen group with a capture server address - nothing pushed");
             else
                 foreach (var t in targets)
-                    logger.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {t.Start}..{t.Start + t.Leds - 1}");
+                    Console.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {t.Start}..{t.Start + t.Leds - 1}");
         }
 
         foreach (var target in targets)
