@@ -67,6 +67,18 @@ const CaptureServerField = ({
       >
         Apply
       </Button>
+      {/* Jumps straight to the capture server's own editor, which is where zones and colour live. */}
+      <Button
+        as="a"
+        size="sm"
+        variant="outline"
+        href={saved ? saved.replace(/\/+$/, "") : undefined}
+        target="_blank"
+        rel="noopener noreferrer"
+        isDisabled={!saved}
+      >
+        Open
+      </Button>
       <Text fontSize={"0.8rem"} opacity={dirty ? 0.9 : 0.55}>
         {dirty ? "unsaved" : saved ? "saved" : "not set"}
       </Text>
