@@ -8,6 +8,9 @@ public interface IColorSink : IDisposable
 {
     string Name { get; }
 
+    /// <summary>How many LEDs of a frame this sink consumes. Used to slice one frame across several devices.</summary>
+    int LedCount { get; }
+
     void Send(ReadOnlySpan<Rgb> colors);
 
     /// <summary>Called when the source stops producing colours (deactivation, source failure).</summary>
@@ -18,6 +21,8 @@ public interface IColorSink : IDisposable
 public sealed class NullSink : IColorSink
 {
     public string Name => "none";
+
+    public int LedCount => 0;
 
     public void Send(ReadOnlySpan<Rgb> colors) { }
 

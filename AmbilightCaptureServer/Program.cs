@@ -74,10 +74,24 @@ if (options.WledHost is not null)
     SettingsStore.Save(settings);
 }
 
-static IColorSink CreateSink(SinkSettings s) =>
-    s.Type.Equals("wled", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(s.Host)
-        ? new WledUdpSink(s.Host, s.Port, s.EffectiveRanges)
-        : new NullSink();
+static IColorSink CreateSink(SinkSettings s)
+{
+    if (!s.Type.Equals("wled", StringComparison.OrdinalIgnoreCase))
+        return new NullSink();
+
+    // One sink per WLED device; a multi-device group gets a MultiSink that slices the frame in order.
+    var sinks = s.EffectiveOutputs
+        .Where(o => !string.IsNullOrWhiteSpace(o.Host) && o.Segments.Count > 0)
+        .Select(o => (IColorSink)new WledUdpSink(o.Host, o.Port, o.Segments))
+        .ToList();
+
+    return sinks.Count switch
+    {
+        0 => new NullSink(),
+        1 => sinks[0],
+        _ => new MultiSink(sinks),
+    };
+}
 
 IColorSink sink = CreateSink(settings.Sink);
 

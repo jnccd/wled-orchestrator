@@ -6,6 +6,9 @@ namespace AmbilightCaptureServer;
 /// <summary>A contiguous run of physical LEDs that receives the next chunk of zone colours.</summary>
 public sealed record LedRange(int Start, int Leds);
 
+/// <summary>One WLED device and the LED ranges on it that this server drives.</summary>
+public sealed record WledOutput(string Host, int Port, List<LedRange> Segments);
+
 public sealed class SinkSettings
 {
     public string Type { get; set; } = "none";
@@ -24,7 +27,18 @@ public sealed class SinkSettings
     public IReadOnlyList<LedRange> EffectiveRanges =>
         Segments is { Count: > 0 } ranges ? ranges : [new LedRange(Start, Leds)];
 
-    public int TotalLeds => EffectiveRanges.Sum(r => r.Leds);
+    /// <summary>
+    /// Optional multi-device output, one entry per WLED device. Zone LED indices run across the outputs in order,
+    /// so with two devices the first one's LEDs come first in the frame. Empty means "one output from Host/Segments".
+    /// </summary>
+    public List<WledOutput>? Outputs { get; set; }
+
+    public IReadOnlyList<WledOutput> EffectiveOutputs =>
+        Outputs is { Count: > 0 } outputs
+            ? outputs
+            : [new WledOutput(Host ?? "", Port, [.. EffectiveRanges])];
+
+    public int TotalLeds => EffectiveOutputs.Sum(o => o.Segments.Sum(r => r.Leds));
 }
 
 /// <summary>

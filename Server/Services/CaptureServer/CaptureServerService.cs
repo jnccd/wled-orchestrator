@@ -12,8 +12,8 @@ namespace Server.Services.CaptureServer;
 /// traffic is one small PUT per capture server when something changed - no image data, no per-frame coupling.
 ///
 /// The address is per group (it belongs to the group's configuration, like a theme's parameters), so two groups
-/// can point at different capture servers, and two groups sharing one server get their ranges merged into that
-/// server's single sink.
+/// can point at different capture servers. A group may hold segments on several WLED devices; those are pushed as
+/// separate outputs, and the capture server slices one frame across them in the order given here.
 /// </summary>
 [RegisterImplementation(ServiceRegisterType.Singleton, typeof(CaptureServerService))]
 public class CaptureServerService(DataStoreService dataStore, LoggerService logger)
@@ -54,7 +54,7 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
             while (true)
             {
                 try { await Reconcile(); }
-                catch (Exception e) { logger.WriteLine(e, LogLevel.Debug); }
+                catch (Exception e) { Console.WriteLine($"[capture] reconcile failed: {e}"); }
 
                 await Task.Delay(ReconcileInterval);
             }
@@ -95,39 +95,46 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
         // Announce the derived targets whenever they change: without this the loop is silent and a wrong
         // (or unreachable) address looks exactly like "the integration does nothing".
-        string signature = string.Join(";", targets.Select(t => $"{t.Url}|{t.Host}|{Describe(t.Ranges)}"));
+        string signature = string.Join(";", targets.Select(t => $"{t.Url}|{Describe(t.Outputs)}"));
         if (signature != lastTargetSignature)
         {
             lastTargetSignature = signature;
             if (targets.Count == 0)
-                logger.WriteLine("[capture] no screen group with a capture server address - nothing pushed");
+                Console.WriteLine("[capture] no screen group with 'Capture Server' selected - nothing pushed");
             else
                 foreach (var t in targets)
-                    Console.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {Describe(t.Ranges)}");
+                    Console.WriteLine($"[capture] target {t.Url} -> {Describe(t.Outputs)}");
         }
 
         foreach (var target in targets)
         {
-            string key = $"{target.Host}|{target.Port}|{Describe(target.Ranges)}";
+            string key = Describe(target.Outputs);
             if (lastPushed.TryGetValue(target.Url, out var previous) && previous == key)
                 continue;
 
-            // start/leds stay for older capture servers (they then paint one contiguous block); segments is the
-            // precise description and leaves the gaps between the group's WLED segments untouched.
+            var first = target.Outputs[0];
+
+            // host/start/leds stay for older capture servers (they then paint one contiguous block on one
+            // device); outputs is the precise description: one entry per WLED device, each with its own ranges.
             var body = new
             {
                 type = "wled",
-                host = target.Host,
-                port = target.Port,
-                start = target.Ranges[0].Start,
-                leds = target.Ranges.Sum(r => r.Leds),
-                segments = target.Ranges.Select(r => new { start = r.Start, leds = r.Leds }),
+                host = first.Host,
+                port = WledRealtimePort,
+                start = first.Ranges[0].Start,
+                leds = first.Ranges.Sum(r => r.Leds),
+                outputs = target.Outputs.Select(o => new
+                {
+                    host = o.Host,
+                    port = WledRealtimePort,
+                    segments = o.Ranges.Select(r => new { start = r.Start, leds = r.Leds }),
+                }),
             };
 
             if (await SendAsync(target.Url, body, "/api/sink").ConfigureAwait(false))
             {
                 lastPushed[target.Url] = key;
-                logger.WriteLine($"[capture] {target.Url}: sink pushed ({target.Host} LEDs {Describe(target.Ranges)})");
+                logger.WriteLine($"[capture] {target.Url}: sink pushed ({Describe(target.Outputs)})");
             }
         }
     }
@@ -200,9 +207,9 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
             LogLevel.Warn);
     }
 
-    List<(string Url, string Host, int Port, List<(int Start, int Leds)> Ranges)> BuildTargets()
+    List<(string Url, List<(string Host, List<(int Start, int Leds)> Ranges)> Outputs)> BuildTargets()
     {
-        var targets = new List<(string Url, string Host, int Port, List<(int Start, int Leds)> Ranges)>();
+        var targets = new List<(string Url, List<(string Host, List<(int Start, int Leds)> Ranges)> Outputs)>();
 
         lock (dataStore.lockject)
         {
@@ -212,42 +219,33 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
             foreach (var group in byUrl)
             {
-                var segments = group.SelectMany(g => g.LedSegments).ToList();
+                var segments = group.SelectMany(g => g.LedSegments).Where(s => s.Length > 0).ToList();
                 if (segments.Count == 0)
                     continue;
 
-                // One capture server drives one device: its sink is a single host and LED range.
-                var addresses = segments.Select(s => s.WledServerAddress).Distinct().ToList();
-                if (addresses.Count > 1)
-                    logger.WriteLine($"[capture] {group.Key}: groups span {addresses.Count} WLED devices; only {addresses[0]} is driven", LogLevel.Warn);
-
-                // A group may hold several WLED segments, so push the ranges rather than one block from the
-                // lowest start to the highest end: that block would paint the LEDs in between, which belong to
-                // whatever else uses the device.
-                var selected = segments.Where(s => s.WledServerAddress == addresses[0]).ToList();
-                var ranges = selected
-                    .Where(s => s.Length > 0)
-                    .OrderBy(s => s.Start)
-                    .Select(s => (Start: s.Start, Leds: s.Length))
+                // One output per WLED device, ordered by address so the zone -> LED numbering the capture server
+                // shows stays stable across ticks and restarts.
+                var outputs = segments
+                    .GroupBy(s => s.WledServerAddress)
+                    .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => (
+                        Host: HostOf(g.Key),
+                        Ranges: Merge(g.OrderBy(s => s.Start).Select(s => (Start: s.Start, Leds: s.Length)).ToList())))
                     .ToList();
 
-                if (ranges.Count == 0)
-                    continue;
-
-                ranges = Merge(ranges);
-
-                string host = Uri.TryCreate(addresses[0], UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)
-                    ? uri.Host
-                    : addresses[0];
-
-                targets.Add((group.Key, host, WledRealtimePort, ranges));
+                targets.Add((group.Key, outputs));
             }
         }
 
         return targets;
     }
 
-    /// <summary>Coalesces adjacent or overlapping ranges so a multi-segment group needs as few packets as possible.</summary>
+    static string HostOf(string address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)
+            ? uri.Host
+            : address;
+
+    /// <summary>Coalesces adjacent or overlapping ranges so a multi-segment device needs as few packets as possible.</summary>
     static List<(int Start, int Leds)> Merge(List<(int Start, int Leds)> ranges)
     {
         var merged = new List<(int Start, int Leds)>();
@@ -271,6 +269,9 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         return merged;
     }
 
-    static string Describe(List<(int Start, int Leds)> ranges) =>
+    static string DescribeRanges(List<(int Start, int Leds)> ranges) =>
         string.Join(", ", ranges.Select(r => $"{r.Start}..{r.Start + r.Leds - 1}"));
+
+    static string Describe(List<(string Host, List<(int Start, int Leds)> Ranges)> outputs) =>
+        string.Join(" | ", outputs.Select(o => $"{o.Host} LEDs {DescribeRanges(o.Ranges)}"));
 }
