@@ -41,6 +41,7 @@ public sealed class AppSettings
 {
     public SinkSettings Sink { get; set; } = new();
     public ColorSettings Color { get; set; } = new();
+    public BlackBarSettings BlackBars { get; set; } = new();
 }
 
 /// <summary>Persists <c>settings.json</c> next to the executable, written atomically.</summary>

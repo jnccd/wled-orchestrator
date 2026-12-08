@@ -80,6 +80,7 @@ IColorSink sink = CreateSink(settings.Sink);
 using var pipeline = new CapturePipeline(source, averager, sink, options.Fps, settings.Sink.Leds);
 pipeline.SetColorSettings(settings.Color);
 averager.HdrWhiteNits = options.HdrWhiteNits ?? settings.Color.HdrWhiteNits;
+pipeline.SetBlackBars(settings.BlackBars);
 
 var zones = ResolveZones(options, jsonOptions);
 if (zones is not null)
@@ -127,7 +128,7 @@ if (options.NoHttp)
             // "1.0 fps" there is misleading. Say idle instead.
             string head = delta == 0 ? "   idle" : $"{fps,5:0.0} fps";
             Console.WriteLine($"  {head}  frames {h.Frames,6}  {h.LastFrameMs,7:0.0} ms/frame  {h.Format,-14} {averager.Transfer,-6} {h.Encoding,-7}  zones {h.Zones,3}  zone[0] {z0}" +
-                              (h.Note is null ? "" : $"  [{h.Note}]"));
+                              (((settings.BlackBars.Enabled) ? $"  bars {pipeline.GetBars()}" : "") + (h.Note is null ? "" : $"  [{h.Note}]")));
         }
     }) { IsBackground = true };
     status.Start();
@@ -154,6 +155,9 @@ app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
 
 app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZones() }));
 
+// What the sampler actually uses (after black-bar remapping); the editor draws these as outlines.
+app.MapGet("/api/effective-zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetEffectiveZones() }));
+
 // Output target and colour correction, both mutable at runtime so the orchestrator can steer this server.
 app.MapGet("/api/sink", () => Results.Json(settings.Sink));
 
@@ -169,6 +173,24 @@ app.MapPut("/api/sink", (SinkSettings next) =>
 });
 
 app.MapGet("/api/color", () => Results.Json(settings.Color));
+
+// Flat shape on purpose: it must match what the editor sends and reads, otherwise the page shows stale state
+// while the server has the setting (which is what made the checkbox appear not to save).
+app.MapGet("/api/blackbars", () => Results.Json(new
+{
+    enabled = settings.BlackBars.Enabled,
+    thresholdPercent = settings.BlackBars.ThresholdPercent,
+    maxInset = settings.BlackBars.MaxInset,
+    detected = pipeline.GetBars().ToString(),
+}));
+
+app.MapPut("/api/blackbars", (BlackBarSettings next) =>
+{
+    settings.BlackBars = next;
+    SettingsStore.Save(settings);
+    pipeline.SetBlackBars(next);
+    return Results.Accepted(value: next);
+});
 
 app.MapPut("/api/color", (ColorSettings next) =>
 {

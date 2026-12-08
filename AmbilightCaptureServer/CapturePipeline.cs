@@ -46,6 +46,22 @@ public sealed class CapturePipeline : IDisposable
 
     int _ledCount;
     volatile ColorSettings _color = new();
+
+    // Black bars: detected at most once per second from a small luminance grid, only when enabled.
+    BlackBarSettings _barSettings = new();
+    BarInsets _bars = BarInsets.None;
+    // Bar detection cadence. The cheap path is one small blit; the backend fallback copies a whole frame, which
+    // during fullscreen video is what pushed the process to ~3.8 % CPU. Bars change when a video starts, so both
+    // are deliberately slow.
+    const double BarCheckIntervalMs = 1000;
+    const double BarFallbackIntervalMs = 5000;
+
+    double _lastBarCheckMs = double.NegativeInfinity;
+    double _lastBarFallbackMs = double.NegativeInfinity;
+    readonly Queue<BarInsets> _barHistory = new();
+    Zone[] _effectiveZones = [];
+    Zone[]? _effectiveFor;
+    BarInsets _effectiveBars;
     Rgb[] _ledFrame = [];
     bool _indexedByLed;
 
@@ -99,6 +115,59 @@ public sealed class CapturePipeline : IDisposable
             {
                 zones = _zones;
                 working = _working;
+            }
+
+            if (_barSettings.Enabled && clock.Elapsed.TotalMilliseconds - _lastBarCheckMs > BarCheckIntervalMs)
+            {
+                _lastBarCheckMs = clock.Elapsed.TotalMilliseconds;
+
+                // Cheap path first: one small GDI blit. It is blind to content composed through an overlay plane
+                // (fullscreen video), which shows up as an entirely black frame - that is the signal to ask the
+                // capture backend instead, which is correct but costs a full frame copy, so we only do it then.
+                var detected = BarInsets.None;
+                var grid = Preview.TrySampleLuma(64, 36);
+                if (grid is not null)
+                    detected = BlackBars.Detect(grid, 64, 36, _barSettings);
+
+                // The backend fallback copies a whole frame, so it is rate limited separately: a fullscreen
+                // video would otherwise stall the capture loop every second.
+                bool mayFallBack = clock.Elapsed.TotalMilliseconds - _lastBarFallbackMs > BarFallbackIntervalMs;
+                if (detected.IsNone && mayFallBack && (grid is null || IsAllBlack(grid, _barSettings)))
+                {
+                    _lastBarFallbackMs = clock.Elapsed.TotalMilliseconds;
+                    byte[]? bmp = _source.TryCapturePreview(160, _averager.HdrWhiteNits, out var preview) ? preview : null;
+                    var backendGrid = bmp is null ? null : BmpLuma.Grid(bmp, 64);
+                    if (backendGrid is not null)
+                        detected = BlackBars.Detect(backendGrid, 64, Math.Max(4, backendGrid.Length / 64), _barSettings);
+                }
+
+                // Require agreement across three samples: a dark scene or a fade would otherwise move every
+                // zone for a second and move it back.
+                _barHistory.Enqueue(detected);
+                while (_barHistory.Count > 3) _barHistory.Dequeue();
+                var stable = Median(_barHistory);
+                if (stable != _bars)
+                {
+                    Console.Error.WriteLine($"[bars] {stable} (median of {_barHistory.Count})");
+                    _bars = stable;
+                }
+            }
+
+            if (!_bars.IsNone)
+            {
+                if (!ReferenceEquals(_effectiveFor, zones) || _effectiveBars != _bars)
+                {
+                    _effectiveZones = BlackBars.Remap(zones, _bars);
+                    _effectiveFor = zones;
+                    _effectiveBars = _bars;
+                }
+
+                zones = _effectiveZones;
+                working = zones.Length == _working.Length ? _working : new Rgb[zones.Length];
+            }
+            else
+            {
+                _effectiveFor = null;
             }
 
             if (zones.Length > 0 && working.Length == zones.Length)
@@ -250,9 +319,62 @@ public sealed class CapturePipeline : IDisposable
 
     public ColorSettings GetColorSettings() => _color;
 
+    public void SetBlackBars(BlackBarSettings settings)
+    {
+        _barSettings = settings;
+        _bars = BarInsets.None;
+        _effectiveFor = null;
+        _lastBarCheckMs = double.NegativeInfinity;
+    }
+
+    public BarInsets GetBars() => _bars;
+
+    /// <summary>The zone table as the sampler sees it, i.e. after black-bar remapping.</summary>
+    public Zone[] GetEffectiveZones()
+    {
+        lock (_lock)
+        {
+            if (_bars.IsNone)
+                return _zones;
+
+            if (!ReferenceEquals(_effectiveFor, _zones) || _effectiveBars != _bars)
+            {
+                _effectiveZones = BlackBars.Remap(_zones, _bars);
+                _effectiveFor = _zones;
+                _effectiveBars = _bars;
+            }
+
+            return _effectiveZones;
+        }
+    }
+
+    static BarInsets Median(Queue<BarInsets> history)
+    {
+        if (history.Count == 0)
+            return BarInsets.None;
+
+        double Edge(Func<BarInsets, double> pick)
+        {
+            var values = history.Select(pick).OrderBy(v => v).ToArray();
+            return values[values.Length / 2];
+        }
+
+        return new BarInsets(
+            Edge(b => b.Top), Edge(b => b.Bottom), Edge(b => b.Left), Edge(b => b.Right));
+    }
+
+    static bool IsAllBlack(byte[] grid, BlackBarSettings settings)
+    {
+        int threshold = (int)(Math.Clamp(settings.ThresholdPercent, 0.1, 30) / 100.0 * 255.0);
+        foreach (byte b in grid)
+            if (b > threshold)
+                return false;
+        return true;
+    }
+
     /// <summary>Latest preview from the capture backend, or null while the first one is being produced.</summary>
     public byte[]? TryGetPreview(int maxWidth) =>
-        _source.TryCapturePreview(maxWidth, out var bmp) ? bmp : null;
+        _source.TryCapturePreview(maxWidth, _averager.HdrWhiteNits, out var bmp) ? bmp : null;
 
     public void Dispose()
     {

@@ -65,7 +65,7 @@ public sealed unsafe class SyntheticFrameSource : IFrameSource
 
     public void EndFrame() { }
 
-    public bool TryCapturePreview(int maxWidth, out byte[]? bmp)
+    public bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp)
     {
         bmp = null;
         return false;

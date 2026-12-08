@@ -85,5 +85,5 @@ public interface IFrameSource : IDisposable
     /// disagree with the strip (GDI, for instance, returns Windows' 8 bit SDR approximation of an HDR composition
     /// and looks washed out against a float surface).
     /// </summary>
-    bool TryCapturePreview(int maxWidth, out byte[]? bmp);
+    bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp);
 }

@@ -156,6 +156,52 @@ public static unsafe class Preview
         _ready = false;
     }
 
+    /// <summary>
+    /// Pooled luminance grid (0..255 per cell) of the screen, for black-bar detection. One blit plus a few
+    /// thousand additions - the caller decides how often.
+    /// </summary>
+    public static byte[]? TrySampleLuma(int gridW, int gridH)
+    {
+        lock (Gate)
+        {
+            if (!Ensure() || !BitBlt(_memDc, 0, 0, _width, _height, _screenDc, 0, 0, SRCCOPY))
+                return null;
+
+            gridW = Math.Clamp(gridW, 4, _width);
+            gridH = Math.Clamp(gridH, 4, _height);
+            var grid = new byte[gridW * gridH];
+            int srcPitch = _width * 4;
+
+            for (int gy = 0; gy < gridH; gy++)
+            {
+                int y0 = (int)((long)gy * _height / gridH);
+                int y1 = Math.Max(y0 + 1, (int)((long)(gy + 1) * _height / gridH));
+                for (int gx = 0; gx < gridW; gx++)
+                {
+                    int x0 = (int)((long)gx * _width / gridW);
+                    int x1 = Math.Max(x0 + 1, (int)((long)(gx + 1) * _width / gridW));
+
+                    long sum = 0;
+                    int n = 0;
+                    for (int y = y0; y < y1; y += 2)
+                    {
+                        byte* row = _bits + (long)y * srcPitch;
+                        for (int x = x0; x < x1; x += 2)
+                        {
+                            byte* px = row + (long)x * 4;
+                            sum += (byte)((px[2] * 54 + px[1] * 183 + px[0] * 19) >> 8);   // ~Rec.601 luma
+                            n++;
+                        }
+                    }
+
+                    grid[gy * gridW + gx] = n == 0 ? (byte)0 : (byte)(sum / n);
+                }
+            }
+
+            return grid;
+        }
+    }
+
     public static (int Width, int Height) Size()
     {
         lock (Gate)

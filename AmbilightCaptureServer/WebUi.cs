@@ -98,6 +98,15 @@ public static class WebUi
   <div class="muted">HDR white is the exposure knob for an HDR desktop: scRGB encodes 1.0 as 80 nits, so this is
   how bright SDR white is on your panel. Raise it if the picture is overexposed.</div>
 
+  <h2>Black bars</h2>
+  <div class="row">
+    <div><label><input id="bbOn" type="checkbox" style="width:auto;margin-right:6px">Ignore bars</label></div>
+    <div><label>Threshold %</label><input id="bbThresh" type="number" value="2" step="0.5" min="0.5" max="20"></div>
+  </div>
+  <button id="applyBars">Apply bars</button>
+  <div class="muted">Letterbox/pillarbox handling, off by default. Zones are remapped into the content area and
+  zones inside a bar stay black. Detection runs at most once per second on a small grid.</div>
+
   <h2>Zone table</h2>
   <textarea id="json" spellcheck="false"></textarea>
   <button id="apply" class="primary">Apply JSON to server</button>
@@ -109,7 +118,7 @@ public static class WebUi
     <img id="bg" alt="screen">
     <svg id="view" viewBox="0 0 1 1" preserveAspectRatio="none"></svg>
   </div>
-  <div class="muted">Background is a live screenshot of the primary screen. Zones are drawn as rectangles; the
+  <div class="muted">Dashed outlines show the zones the sampler actually uses (they shrink into the picture when black bars are detected). Background is a live screenshot of the primary screen. Zones are drawn as rectangles; the
   fill is the colour each one currently samples, and the number is its LED index.</div>
 </main>
 
@@ -119,6 +128,7 @@ const svgNS = 'http://www.w3.org/2000/svg';
 let zones = [];          // { id, x, y, width, height, inset, led }
 let colors = [];
 let selected = -1;
+let effective = [];   // zones after black-bar remapping, drawn as outlines
 let pending = null;      // { x, y, width, height }
 let dragging = null;
 
@@ -163,6 +173,21 @@ function render() {
       svg.appendChild(t);
     }
   });
+
+  // Outlines of what the sampler actually uses - they differ from the editable rectangles when black bars
+  // are detected, which is the only way to see the remap from here.
+  if (effective.length) {
+    effective.forEach(z => {
+      const r = document.createElementNS(svgNS, 'rect');
+      r.setAttribute('x', z.x); r.setAttribute('y', z.y);
+      r.setAttribute('width', Math.max(0.002, z.width)); r.setAttribute('height', Math.max(0.002, z.height));
+      r.setAttribute('fill', 'none');
+      r.setAttribute('stroke', '#48e0c0');
+      r.setAttribute('stroke-width', '0.0015');
+      r.setAttribute('stroke-dasharray', '0.006 0.004');
+      svg.appendChild(r);
+    });
+  }
 
   if (pending) {
     const r = document.createElementNS(svgNS, 'rect');
@@ -362,6 +387,22 @@ $('applySink').onclick = async () => {
   } catch { }
 };
 
+async function loadBars() {
+  try {
+    const b = await fetch('/api/blackbars').then(r => r.json());
+    $('bbOn').checked = !!b.enabled;
+    $('bbThresh').value = b.thresholdPercent ?? 2;
+  } catch { }
+}
+
+$('applyBars').onclick = async () => {
+  const body = { enabled: $('bbOn').checked, thresholdPercent: +$('bbThresh').value, maxInset: 0.35 };
+  try {
+    const r = await fetch('/api/blackbars', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    $('stat').textContent = r.ok ? `black bars ${body.enabled ? 'on' : 'off'}` : `bars failed: ${r.status}`;
+  } catch { }
+};
+
 $('applyColor').onclick = async () => {
   const body = { hueShift: +$('cHue').value, saturation: +$('cSat').value, brightness: +$('cBri').value };
   try {
@@ -397,8 +438,12 @@ async function refreshBg() {
 }
 async function tick() {
   try {
-    const c = await fetch('/api/colors').then(r => r.json());
+    const [c, e] = await Promise.all([
+      fetch('/api/colors').then(r => r.json()),
+      fetch('/api/effective-zones').then(r => r.json()).catch(() => ({ zones: [] })),
+    ]);
     colors = c.colors || [];
+    effective = (e.zones || []).length === zones.length ? [] : (e.zones || []);
     render();
   } catch { }
   try {
@@ -418,6 +463,7 @@ async function tick() {
   } catch { }
   if (!zones.length) zones = ring(84, 0.06, 'tl', 'cw');
   loadSettings();
+  loadBars();
   refreshBg();
   window.addEventListener('resize', fitOverlay);
   fitOverlay();

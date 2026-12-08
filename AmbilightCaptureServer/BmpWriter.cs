@@ -12,7 +12,7 @@ namespace AmbilightCaptureServer;
 /// </summary>
 public static unsafe class BmpWriter
 {
-    public static byte[]? Write(byte* source, int width, int height, int pitch, FrameFormat format, TransferFunction transfer, int maxWidth)
+    public static byte[]? Write(byte* source, int width, int height, int pitch, FrameFormat format, TransferFunction transfer, int maxWidth, double hdrWhiteNits = 160)
     {
         if (source == null || width <= 0 || height <= 0)
             return null;
@@ -50,9 +50,9 @@ public static unsafe class BmpWriter
                 {
                     case FrameFormat.Rgba16Float:
                     {
-                        r = Encode(Half(*(ushort*)(px + 0)), transfer);
-                        g = Encode(Half(*(ushort*)(px + 2)), transfer);
-                        b = Encode(Half(*(ushort*)(px + 4)), transfer);
+                        r = Encode(Half(*(ushort*)(px + 0)), transfer, hdrWhiteNits);
+                        g = Encode(Half(*(ushort*)(px + 2)), transfer, hdrWhiteNits);
+                        b = Encode(Half(*(ushort*)(px + 4)), transfer, hdrWhiteNits);
                         break;
                     }
                     case FrameFormat.Rgb10a2:
@@ -107,10 +107,15 @@ public static unsafe class BmpWriter
     /// linear or PQ surface is tone mapped and sRGB encoded. Getting this wrong made the preview look washed out
     /// even when the strip was correct - the preview was encoding display-referred data a second time.
     /// </summary>
-    static byte Encode(double sample, TransferFunction transfer) =>
-        transfer == TransferFunction.Srgb
-            ? (byte)Math.Clamp(Math.Round(sample * 255.0), 0, 255)
-            : (byte)ToByte(Light(sample, transfer));
+    static byte Encode(double sample, TransferFunction transfer, double hdrWhiteNits) =>
+        transfer switch
+        {
+            TransferFunction.Srgb => (byte)Math.Clamp(Math.Round(sample * 255.0), 0, 255),
+            // scRGB encodes 1.0 as 80 nits: scale to the desktop's SDR white exactly like the LED path does,
+            // otherwise the preview stays ~2x too bright while the strip is already correct.
+            TransferFunction.Linear => (byte)ToByte(Light(sample, transfer) / Math.Max(1e-3, hdrWhiteNits / 80.0)),
+            _ => (byte)ToByte(Light(sample, transfer)),
+        };
 
     /// <summary>Sample value → linear light in reference-white units, honouring PQ surfaces.</summary>
     static double Light(double sample, TransferFunction transfer)

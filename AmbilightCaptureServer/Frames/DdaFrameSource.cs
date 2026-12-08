@@ -47,6 +47,7 @@ public sealed unsafe class DdaFrameSource : IFrameSource
 
     // Preview: encoded on the capture thread, from the same surface the zones come from.
     volatile bool _previewRequested;
+    double _hdrWhiteNits = 160;
     int _previewMaxWidth = 960;
     byte[]? _previewBmp;
     ID3D11Texture2D? _fullStaging;
@@ -302,8 +303,9 @@ public sealed unsafe class DdaFrameSource : IFrameSource
         return new FrameRef(origin, tile.W, tile.H, _mappedPitch, Format);
     }
 
-    public bool TryCapturePreview(int maxWidth, out byte[]? bmp)
+    public bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp)
     {
+        _hdrWhiteNits = hdrWhiteNits;
         _previewMaxWidth = maxWidth;
         _previewRequested = true;
         bmp = _previewBmp;
@@ -345,7 +347,7 @@ public sealed unsafe class DdaFrameSource : IFrameSource
         try
         {
             return BmpWriter.Write((byte*)mapped.DataPointer, (int)desc.Width, (int)desc.Height,
-                (int)mapped.RowPitch, Format, Transfer, maxWidth);
+                (int)mapped.RowPitch, Format, Transfer, maxWidth, _hdrWhiteNits);
         }
         finally
         {

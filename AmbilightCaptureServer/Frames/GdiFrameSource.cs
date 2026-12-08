@@ -156,7 +156,7 @@ public sealed unsafe class GdiFrameSource : IFrameSource
         LastBlitMs = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
     }
 
-    public bool TryCapturePreview(int maxWidth, out byte[]? bmp)
+    public bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp)
     {
         bmp = null;
         if (!_haveFrame)
