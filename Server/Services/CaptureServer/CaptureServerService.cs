@@ -45,6 +45,10 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
     string? lastTargetSignature;
 
+    // Counted during BuildTargets so the "nothing pushed" line can say which of the two states it is.
+    int screenGroupCount;
+    int screenSegmentCount;
+
     public void Start()
     {
         Console.WriteLine("[capture] reconciler started");
@@ -100,7 +104,14 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         {
             lastTargetSignature = signature;
             if (targets.Count == 0)
-                Console.WriteLine("[capture] no screen group with 'Capture Server' selected - nothing pushed");
+            {
+                // Two different situations, and they need different fixes: no group is screen-driven at all,
+                // versus a screen group that currently holds no LED segments (which is what moving its last
+                // segment out looks like).
+                Console.WriteLine(screenGroupCount == 0
+                    ? "[capture] no group is set to 'Capture Server' - nothing pushed"
+                    : $"[capture] {screenGroupCount} 'Capture Server' group(s) hold no LED segments right now - nothing pushed");
+            }
             else
                 foreach (var t in targets)
                     Console.WriteLine($"[capture] target {t.Url} -> {Describe(t.Outputs)}");
@@ -211,6 +222,9 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
     {
         var targets = new List<(string Url, List<(string Host, List<(int Start, int Leds)> Ranges)> Outputs)>();
 
+        screenGroupCount = 0;
+        screenSegmentCount = 0;
+
         lock (dataStore.lockject)
         {
             var byUrl = dataStore.Data.Groups
@@ -219,18 +233,27 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
             foreach (var group in byUrl)
             {
+                screenGroupCount += group.Count();
+
                 var segments = group.SelectMany(g => g.LedSegments).Where(s => s.Length > 0).ToList();
+                screenSegmentCount += segments.Count;
                 if (segments.Count == 0)
                     continue;
 
-                // One output per WLED device, ordered by address so the zone -> LED numbering the capture server
-                // shows stays stable across ticks and restarts.
+                // One output per WLED device, ordered by where the device first appears in the group. That makes
+                // the zone -> LED numbering follow the segment order shown in the UI instead of the alphabet:
+                // ordering by address put a 300-LED window strip before the 84-LED screen strip, so zones 0..83
+                // - authored for the screen - painted the beginning of the window.
                 var outputs = segments
-                    .GroupBy(s => s.WledServerAddress)
-                    .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select((segment, index) => (segment, index))
+                    .GroupBy(x => x.segment.WledServerAddress)
+                    .OrderBy(g => g.Min(x => x.index))
                     .Select(g => (
                         Host: HostOf(g.Key),
-                        Ranges: Merge(g.OrderBy(s => s.Start).Select(s => (Start: s.Start, Leds: s.Length)).ToList())))
+                        Ranges: Merge(g.Select(x => x.segment)
+                            .OrderBy(s => s.Start)
+                            .Select(s => (Start: s.Start, Leds: s.Length))
+                            .ToList())))
                     .ToList();
 
                 targets.Add((group.Key, outputs));

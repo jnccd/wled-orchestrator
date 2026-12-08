@@ -80,6 +80,11 @@ public sealed class CapturePipeline : IDisposable
         {
             _zones = zones;
             _indexedByLed = zones.Any(z => z.Led is not null);
+
+        // With per-LED zones the pattern length is defined by the zones themselves, not by the outputs: each
+        // output mirrors this pattern and resamples it, so a longer strip simply shows more of the same picture.
+        if (_indexedByLed)
+            _ledCount = Math.Max(1, zones.Max(z => z.Led!.Value) + 1);
             _working = new Rgb[zones.Length];
             _published = new Rgb[zones.Length];
             _seq = 0;

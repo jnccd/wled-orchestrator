@@ -104,29 +104,44 @@ public sealed class WledUdpSink : IColorSink
         if (colors.Length == 0)
             return;
 
-        // The frame is a flat run of zone colours; each configured LED range consumes the next slice of it.
-        // One packet per range (chunked only when a range exceeds the MTU), so gaps between segments are left
-        // untouched instead of being painted with the neighbouring zone's colour.
-        int consumed = 0;
+        // Every range mirrors the same pattern: segments of one group show the same picture, whatever their
+        // length. A range that is longer than the pattern is interpolated up, a shorter one down.
         foreach (var range in _ranges)
-        {
-            int available = Math.Min(range.Leds, colors.Length - consumed);
-            if (available <= 0)
-                break;
-
-            SendRange(colors.Slice(consumed, available), range.Start);
-            consumed += available;
-        }
+            SendRange(colors, range.Start, range.Leds);
     }
 
-    void SendRange(ReadOnlySpan<Rgb> colors, int startIndex)
+    /// <summary>
+    /// Samples the pattern at <paramref name="count"/> positions. Linear between neighbours, so a 84-zone pattern
+    /// stretched over a 300 LED strip stays smooth instead of showing blocks.
+    /// </summary>
+    static Rgb Sample(ReadOnlySpan<Rgb> source, int index, int count)
     {
+        if (source.Length == count)
+            return source[index];
+
+        double t = (index + 0.5) * source.Length / count - 0.5;
+        if (t <= 0) return source[0];
+        if (t >= source.Length - 1) return source[^1];
+
+        int i0 = (int)t;
+        double f = t - i0;
+        var a = source[i0];
+        var b = source[i0 + 1];
+        return new Rgb(
+            (byte)Math.Round(a.R + (b.R - a.R) * f),
+            (byte)Math.Round(a.G + (b.G - a.G) * f),
+            (byte)Math.Round(a.B + (b.B - a.B) * f));
+    }
+
+    void SendRange(ReadOnlySpan<Rgb> pattern, int startIndex, int ledCount)
+    {
+        int colorsLength = ledCount;
         const int header = 4;   // protocol, timeout, start index high/low
         int perPacket = (MaxPacketBytes - header) / 3;
 
-        for (int offset = 0; offset < colors.Length; offset += perPacket)
+        for (int offset = 0; offset < colorsLength; offset += perPacket)
         {
-            int count = Math.Min(perPacket, colors.Length - offset);
+            int count = Math.Min(perPacket, colorsLength - offset);
             _frame[0] = DnRgbProtocol;
             _frame[1] = RealtimeTimeoutSecs;
             int start = startIndex + offset;
@@ -136,7 +151,7 @@ public sealed class WledUdpSink : IColorSink
             int p = header;
             for (int i = 0; i < count; i++)
             {
-                var c = colors[offset + i];
+                var c = Sample(pattern, offset + i, colorsLength);
                 _frame[p++] = c.R;
                 _frame[p++] = c.G;
                 _frame[p++] = c.B;

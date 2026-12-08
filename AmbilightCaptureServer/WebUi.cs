@@ -17,27 +17,38 @@ public static class WebUi
 <meta charset="utf-8">
 <title>Ambilight capture</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; font: 13px/1.45 system-ui, sans-serif; background: #14161a; color: #dfe3e8; display: flex; height: 100vh; }
-  aside { width: 400px; padding: 14px; border-right: 1px solid #2a2f36; box-sizing: border-box; overflow: auto; }
-  main { flex: 1; padding: 14px; box-sizing: border-box; display: flex; flex-direction: column; }
-  h1 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
-  h2 { font-size: 12px; margin: 16px 0 6px; color: #9aa4b2; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
-  label { display: block; margin: 8px 0 2px; color: #9aa4b2; font-size: 12px; }
-  input, select, textarea, button { font: inherit; background: #1d2127; color: #e6e9ee;
-    border: 1px solid #333a44; border-radius: 4px; padding: 4px 6px; width: 100%; box-sizing: border-box; }
-  textarea { height: 150px; font-family: ui-monospace, monospace; font-size: 11px; }
-  button { cursor: pointer; background: #232830; border-color: #333a44; color: #dfe3e8; margin-top: 8px; }
-  button.primary { background: #2a6df4; border-color: #2a6df4; color: #fff; }
-  button:disabled { opacity: .45; cursor: default; }
-  .row { display: flex; gap: 8px; } .row > * { flex: 1; }
-  .muted { color: #8b95a3; font-size: 11px; margin-top: 4px; }
-  .stat { font-family: ui-monospace, monospace; font-size: 11px; color: #9aa4b2; margin-top: 10px; white-space: pre-wrap; }
-  .stage { position: relative; flex: 1; min-height: 0; background: #0b0d10; border: 1px solid #2a2f36; border-radius: 4px; overflow: hidden; }
-  .stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: .85; }
-  .stage svg { position: absolute; cursor: crosshair; }
-  .pending { fill: rgba(90,160,255,.18); stroke: #5aa0ff; stroke-width: .0035; stroke-dasharray: .01 .008; }
-  .pending.erase { fill: rgba(255,80,80,.20); stroke: #ff5a5a; }
+  :root { color-scheme: dark; --bg:#1a202c; --card:#2d3748; --line:#4a5568; --text:#e2e8f0; --muted:#a0aec0;
+          --accent:#63b3ed; --primary:#3182ce; --primary-hover:#2b6cb0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 -apple-system, "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--text);
+         display:flex; height:100vh; }
+  aside { width:420px; padding:20px; background:var(--bg); border-right:1px solid var(--line); overflow:auto; }
+  main { flex:1; padding:20px; display:flex; flex-direction:column; }
+  h1 { font-size:1.6rem; margin:0 0 18px; font-weight:700; letter-spacing:-.01em; }
+  h2 { font-size:1.05rem; margin:26px 0 10px; font-weight:700; color:var(--text); }
+  label { display:block; margin:10px 0 4px; color:var(--muted); font-size:.82rem; font-weight:600;
+          text-transform:uppercase; letter-spacing:.06em; }
+  input, select, textarea, button { font:inherit; background:#2d3748; color:var(--text); border:1px solid var(--line);
+          border-radius:.5rem; padding:8px 12px; width:100%; }
+  input:focus, select:focus, textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  textarea { height:160px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.8rem; }
+  button { cursor:pointer; font-weight:600; transition:background .15s, border-color .15s; margin-top:10px; }
+  button:hover:not(:disabled) { background:#3a4759; }
+  button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
+  button.primary:hover:not(:disabled) { background:var(--primary-hover); border-color:var(--primary-hover); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; gap:12px; } .row > * { flex:1; }
+  .muted { color:var(--muted); font-size:.82rem; margin-top:6px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:.5rem; padding:10px 12px; margin-top:8px; }
+  .card b { font-weight:700; }
+  .stat { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.78rem; color:var(--muted);
+          margin-top:14px; white-space:pre-wrap; }
+  .stage { position:relative; flex:1; min-height:0; background:#171923; border:1px solid var(--line);
+           border-radius:.75rem; overflow:hidden; }
+  .stage img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; opacity:.9; }
+  .stage svg { position:absolute; cursor:crosshair; }
+  .pending { fill:rgba(99,179,237,.18); stroke:var(--accent); stroke-width:.0035; stroke-dasharray:.01 .008; }
+  .pending.erase { fill:rgba(245,101,101,.20); stroke:#f56565; }
 </style>
 </head>
 <body>
@@ -81,13 +92,18 @@ public static class WebUi
   </div>
   <button id="applySink" class="primary">Apply output</button>
 
+  <h2>Connected LEDs</h2>
+  <div id="outList"><div class="muted">loading...</div></div>
+  <div class="muted">Every connected segment mirrors the same picture: a segment longer than the zone count is
+  interpolated up, a shorter one down. Zones without an LED index stay black.</div>
+
   <h2>Colour</h2>
   <div class="row">
-    <div><label>Hue shift °</label><input id="cHue" type="number" value="0" step="1" min="-180" max="180"></div>
-    <div><label>Saturation ×</label><input id="cSat" type="number" value="1" step="0.05" min="0" max="4"></div>
+    <div><label>Hue shift ï¿½</label><input id="cHue" type="number" value="0" step="1" min="-180" max="180"></div>
+    <div><label>Saturation ï¿½</label><input id="cSat" type="number" value="1" step="0.05" min="0" max="4"></div>
   </div>
   <div class="row">
-    <div><label>Brightness ×</label><input id="cBri" type="number" value="1" step="0.05" min="0" max="4"></div>
+    <div><label>Brightness ï¿½</label><input id="cBri" type="number" value="1" step="0.05" min="0" max="4"></div>
     <div></div>
   </div>
   <div class="row">
@@ -462,7 +478,26 @@ async function tick() {
     zones = z.zones || [];
   } catch { }
   if (!zones.length) zones = ring(84, 0.06, 'tl', 'cw');
-  loadSettings();
+  async function loadOutputs() {
+  // Mirror semantics, plus each device's own LED count as WLED reports it - the two numbers that explain what
+  // the strip shows.
+  try {
+    const outs = await fetch('/api/outputs').then(r => r.json());
+    const box = document.getElementById('outList');
+    if (!outs.length) { box.innerHTML = '<div class="muted">no output configured</div>'; return; }
+    box.innerHTML = outs.map(o => {
+      const driven = (o.segments || []).map(x => `${x.start}..${x.start + x.leds - 1}`).join(', ') || 'nothing';
+      const wled = o.wledLeds != null ? `${o.wledLeds} LEDs` : (o.error ? 'unreachable' : 'unknown');
+      const label = o.wledName ? `${o.host} (${o.wledName})` : o.host;
+      return `<div class="card"><b>${label}</b><div class="muted">driving ${driven} Â· WLED reports ${wled}</div></div>`;
+    }).join('');
+  } catch {
+    document.getElementById('outList').innerHTML = '<div class="muted">output unavailable</div>';
+  }
+}
+
+loadSettings();
+loadOutputs();
   loadBars();
   refreshBg();
   window.addEventListener('resize', fitOverlay);

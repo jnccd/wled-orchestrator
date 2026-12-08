@@ -195,6 +195,43 @@ app.MapGet("/api/effective-zones", () => Results.Json(new ZoneSet { Zones = pipe
 // Output target and colour correction, both mutable at runtime so the orchestrator can steer this server.
 app.MapGet("/api/sink", () => Results.Json(settings.Sink));
 
+// What is actually being driven, plus each device's own LED count as WLED reports it. The editor shows this so
+// the relationship between the pattern and the physical strips is visible instead of guessed.
+app.MapGet("/api/outputs", async () =>
+{
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(1.5) };
+    var tasks = settings.Sink.EffectiveOutputs.Select(async o =>
+    {
+        int? leds = null;
+        string? name = null;
+        string? error = null;
+        try
+        {
+            var info = await http.GetFromJsonAsync<System.Text.Json.JsonElement>($"http://{o.Host}/json/info");
+            if (info.TryGetProperty("leds", out var l) && l.TryGetProperty("count", out var c) && c.TryGetInt32(out var n))
+                leds = n;
+            if (info.TryGetProperty("name", out var nm))
+                name = nm.GetString();
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
+        }
+
+        return new
+        {
+            host = o.Host,
+            port = o.Port,
+            segments = o.Segments,
+            wledLeds = leds,
+            wledName = name,
+            error,
+        };
+    });
+
+    return Results.Json(await Task.WhenAll(tasks));
+});
+
 app.MapPut("/api/sink", (SinkSettings next) =>
 {
     next.Leds = Math.Max(1, next.Leds);
@@ -202,7 +239,7 @@ app.MapPut("/api/sink", (SinkSettings next) =>
     settings.Sink = next;
     SettingsStore.Save(settings);
     pipeline.SetSink(CreateSink(next));
-    pipeline.SetLedCount(Math.Max(1, next.TotalLeds));
+    // Deliberately not SetLedCount: the output length no longer defines the pattern length (see SetZones).
     return Results.Accepted(value: next);
 });
 

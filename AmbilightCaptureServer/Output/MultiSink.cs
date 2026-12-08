@@ -3,9 +3,9 @@ namespace AmbilightCaptureServer.Output;
 /// <summary>
 /// Fans one frame out to several WLED devices.
 ///
-/// A group can hold segments on more than one device (a screen strip plus a window strip, say). The zone colours
-/// are a flat run, and each device consumes the next slice of it - the same rule the per-device LED ranges already
-/// follow, one level up: the zone's LED index runs across devices in the order they were configured.
+/// A group can hold segments on more than one device (a screen strip plus a window strip, say). Each device shows
+/// the same pattern, resampled to its own length, so the zone LED numbering never depends on how many devices are
+/// involved or how long they are.
 /// </summary>
 public sealed class MultiSink : IColorSink
 {
@@ -19,16 +19,11 @@ public sealed class MultiSink : IColorSink
 
     public void Send(ReadOnlySpan<Rgb> colors)
     {
-        int offset = 0;
+        // Mirror, not slice: every device shows the same picture. Mirroring is what a multi-segment group means
+        // physically (the screen pattern on both strips), and it keeps zone LED indices independent of how many
+        // devices or which lengths are involved. Each sink resamples to its own LED count.
         foreach (var sink in _sinks)
-        {
-            int count = Math.Min(sink.LedCount, colors.Length - offset);
-            if (count <= 0)
-                break;
-
-            sink.Send(colors.Slice(offset, count));
-            offset += count;
-        }
+            sink.Send(colors);
     }
 
     public void Release()
