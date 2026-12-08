@@ -76,12 +76,12 @@ if (options.WledHost is not null)
 
 static IColorSink CreateSink(SinkSettings s) =>
     s.Type.Equals("wled", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(s.Host)
-        ? new WledUdpSink(s.Host, s.Port, s.Start, Math.Max(1, s.Leds))
+        ? new WledUdpSink(s.Host, s.Port, s.EffectiveRanges)
         : new NullSink();
 
 IColorSink sink = CreateSink(settings.Sink);
 
-using var pipeline = new CapturePipeline(source, averager, sink, options.Fps, settings.Sink.Leds);
+using var pipeline = new CapturePipeline(source, averager, sink, options.Fps, Math.Max(1, settings.Sink.TotalLeds));
 pipeline.SetColorSettings(settings.Color);
 averager.HdrWhiteNits = options.HdrWhiteNits ?? settings.Color.HdrWhiteNits;
 pipeline.SetBlackBars(settings.BlackBars);
@@ -164,8 +164,9 @@ app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZo
 // persists, so using it to say "stop for now" left the capture server booting with no sink at all.
 app.MapPost("/api/stop", () =>
 {
+    pipeline.SendBlackFrame();
     pipeline.SetSink(CreateSink(new SinkSettings()));
-    Console.WriteLine("  sink     : stopped by orchestrator (settings kept)");
+    Console.WriteLine("  sink     : stopped by orchestrator (blanked, settings kept)");
     return Results.Accepted();
 });
 
@@ -187,7 +188,7 @@ app.MapPut("/api/sink", (SinkSettings next) =>
     settings.Sink = next;
     SettingsStore.Save(settings);
     pipeline.SetSink(CreateSink(next));
-    pipeline.SetLedCount(next.Leds);
+    pipeline.SetLedCount(Math.Max(1, next.TotalLeds));
     return Results.Accepted(value: next);
 });
 

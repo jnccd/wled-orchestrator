@@ -33,6 +33,13 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
     /// <summary>Capture servers currently being driven. Used to notice servers that should stop.</summary>
     readonly HashSet<string> activeUrls = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>When a URL stopped being driven, so a stop is only sent once it stays gone for a while.</summary>
+    readonly Dictionary<string, DateTime> missingSince = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Grace period before a server that lost its last screen group is told to stop. Moving a segment out
+    /// and back in again is a normal editing action and must not blank the strip in between.</summary>
+    static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(10);
+
     /// <summary>URLs that already failed, so a retry every 5 s logs once instead of flooding.</summary>
     readonly HashSet<string> failing = new(StringComparer.OrdinalIgnoreCase);
 
@@ -64,6 +71,16 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         // strip then shows a fight between two writers.
         foreach (string stale in activeUrls.Where(u => !currentUrls.Contains(u)).ToList())
         {
+            if (!missingSince.TryGetValue(stale, out var since))
+            {
+                missingSince[stale] = DateTime.UtcNow;
+                continue;
+            }
+
+            if (DateTime.UtcNow - since < StopGrace)
+                continue;
+
+            missingSince.Remove(stale);
             activeUrls.Remove(stale);
             lastPushed.Remove(stale);
             if (await SendAsync(stale, null, "/api/stop").ConfigureAwait(false))
@@ -71,11 +88,14 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         }
 
         foreach (string url in currentUrls)
+        {
             activeUrls.Add(url);
+            missingSince.Remove(url);
+        }
 
         // Announce the derived targets whenever they change: without this the loop is silent and a wrong
         // (or unreachable) address looks exactly like "the integration does nothing".
-        string signature = string.Join(";", targets.Select(t => $"{t.Url}|{t.Host}|{t.Start}|{t.Leds}"));
+        string signature = string.Join(";", targets.Select(t => $"{t.Url}|{t.Host}|{Describe(t.Ranges)}"));
         if (signature != lastTargetSignature)
         {
             lastTargetSignature = signature;
@@ -83,28 +103,31 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
                 logger.WriteLine("[capture] no screen group with a capture server address - nothing pushed");
             else
                 foreach (var t in targets)
-                    Console.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {t.Start}..{t.Start + t.Leds - 1}");
+                    Console.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {Describe(t.Ranges)}");
         }
 
         foreach (var target in targets)
         {
-            string key = $"{target.Host}|{target.Port}|{target.Start}|{target.Leds}";
+            string key = $"{target.Host}|{target.Port}|{Describe(target.Ranges)}";
             if (lastPushed.TryGetValue(target.Url, out var previous) && previous == key)
                 continue;
 
+            // start/leds stay for older capture servers (they then paint one contiguous block); segments is the
+            // precise description and leaves the gaps between the group's WLED segments untouched.
             var body = new
             {
                 type = "wled",
                 host = target.Host,
                 port = target.Port,
-                start = target.Start,
-                leds = target.Leds,
+                start = target.Ranges[0].Start,
+                leds = target.Ranges.Sum(r => r.Leds),
+                segments = target.Ranges.Select(r => new { start = r.Start, leds = r.Leds }),
             };
 
             if (await SendAsync(target.Url, body, "/api/sink").ConfigureAwait(false))
             {
                 lastPushed[target.Url] = key;
-                logger.WriteLine($"[capture] {target.Url}: sink pushed ({target.Host} LEDs {target.Start}..{target.Start + target.Leds - 1})");
+                logger.WriteLine($"[capture] {target.Url}: sink pushed ({target.Host} LEDs {Describe(target.Ranges)})");
             }
         }
     }
@@ -143,7 +166,10 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
             if (!response.IsSuccessStatusCode)
             {
-                LogFailure(url, $"HTTP {(int)response.StatusCode}");
+                // 404 is not a network problem: it means the capture server build predates this endpoint.
+                LogFailure(url, (int)response.StatusCode == 404
+                    ? $"{path} not found - the capture server is running an older build"
+                    : $"HTTP {(int)response.StatusCode}");
                 return false;
             }
 
@@ -174,9 +200,9 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
             LogLevel.Warn);
     }
 
-    List<(string Url, string Host, int Port, int Start, int Leds)> BuildTargets()
+    List<(string Url, string Host, int Port, List<(int Start, int Leds)> Ranges)> BuildTargets()
     {
-        var targets = new List<(string Url, string Host, int Port, int Start, int Leds)>();
+        var targets = new List<(string Url, string Host, int Port, List<(int Start, int Leds)> Ranges)>();
 
         lock (dataStore.lockject)
         {
@@ -195,18 +221,56 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
                 if (addresses.Count > 1)
                     logger.WriteLine($"[capture] {group.Key}: groups span {addresses.Count} WLED devices; only {addresses[0]} is driven", LogLevel.Warn);
 
+                // A group may hold several WLED segments, so push the ranges rather than one block from the
+                // lowest start to the highest end: that block would paint the LEDs in between, which belong to
+                // whatever else uses the device.
                 var selected = segments.Where(s => s.WledServerAddress == addresses[0]).ToList();
-                int start = selected.Min(s => s.Start);
-                int end = selected.Max(s => s.Start + s.Length);
+                var ranges = selected
+                    .Where(s => s.Length > 0)
+                    .OrderBy(s => s.Start)
+                    .Select(s => (Start: s.Start, Leds: s.Length))
+                    .ToList();
+
+                if (ranges.Count == 0)
+                    continue;
+
+                ranges = Merge(ranges);
 
                 string host = Uri.TryCreate(addresses[0], UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)
                     ? uri.Host
                     : addresses[0];
 
-                targets.Add((group.Key, host, WledRealtimePort, start, Math.Max(1, end - start)));
+                targets.Add((group.Key, host, WledRealtimePort, ranges));
             }
         }
 
         return targets;
     }
+
+    /// <summary>Coalesces adjacent or overlapping ranges so a multi-segment group needs as few packets as possible.</summary>
+    static List<(int Start, int Leds)> Merge(List<(int Start, int Leds)> ranges)
+    {
+        var merged = new List<(int Start, int Leds)>();
+        foreach (var range in ranges)
+        {
+            if (merged.Count > 0)
+            {
+                var last = merged[^1];
+                int lastEnd = last.Start + last.Leds;
+                if (range.Start <= lastEnd)
+                {
+                    int end = Math.Max(lastEnd, range.Start + range.Leds);
+                    merged[^1] = (last.Start, end - last.Start);
+                    continue;
+                }
+            }
+
+            merged.Add(range);
+        }
+
+        return merged;
+    }
+
+    static string Describe(List<(int Start, int Leds)> ranges) =>
+        string.Join(", ", ranges.Select(r => $"{r.Start}..{r.Start + r.Leds - 1}"));
 }

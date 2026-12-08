@@ -3,6 +3,9 @@ using System.Text.Json;
 namespace AmbilightCaptureServer;
 
 /// <summary>Where the colours go. Persisted so a restart does not lose the device target.</summary>
+/// <summary>A contiguous run of physical LEDs that receives the next chunk of zone colours.</summary>
+public sealed record LedRange(int Start, int Leds);
+
 public sealed class SinkSettings
 {
     public string Type { get; set; } = "none";
@@ -10,6 +13,18 @@ public sealed class SinkSettings
     public int Port { get; set; } = 21324;
     public int Start { get; set; }
     public int Leds { get; set; } = 84;
+
+    /// <summary>
+    /// Optional non-contiguous output: a group may consist of several WLED segments, and only those must be
+    /// painted. Zone LED indices run across the ranges in order (range 1 first), so zones do not have to know
+    /// about the physical layout. Empty means "one range of Start/Leds".
+    /// </summary>
+    public List<LedRange>? Segments { get; set; }
+
+    public IReadOnlyList<LedRange> EffectiveRanges =>
+        Segments is { Count: > 0 } ranges ? ranges : [new LedRange(Start, Leds)];
+
+    public int TotalLeds => EffectiveRanges.Sum(r => r.Leds);
 }
 
 /// <summary>

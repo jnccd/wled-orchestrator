@@ -306,6 +306,24 @@ public sealed class CapturePipeline : IDisposable
     }
 
     /// <summary>Replaces the output. The old sink is retired (not disposed mid-frame) and cleaned up on exit.</summary>
+    /// <summary>
+    /// Blanks the strip before the sink is swapped out. Without this the LEDs keep the last frame until WLED's
+    /// realtime timeout expires (255 s in our DNRGB header), so "stopped" still looked like stale colours on the
+    /// strip long after the capture server went quiet.
+    /// </summary>
+    public void SendBlackFrame()
+    {
+        try
+        {
+            int count = Math.Max(1, _ledCount);
+            _sink.Send(new Rgb[count]);
+        }
+        catch
+        {
+            // Best effort: a failing blank must not prevent the stop.
+        }
+    }
+
     public void SetSink(IColorSink sink)
     {
         lock (_lock)

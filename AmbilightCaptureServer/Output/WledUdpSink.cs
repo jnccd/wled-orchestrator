@@ -45,18 +45,20 @@ public sealed class WledUdpSink : IColorSink
     readonly Socket _socket = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
     readonly IPEndPoint _endpoint;
     readonly byte[] _frame = new byte[MaxPacketBytes];
-    readonly int _startIndex;
+    readonly LedRange[] _ranges;
     readonly object _lock = new();
 
-    public WledUdpSink(string host, int port, int startIndex, int ledCount)
+    public WledUdpSink(string host, int port, IReadOnlyList<LedRange> ranges)
     {
         _endpoint = new IPEndPoint(Resolve(host), port);
-        _startIndex = startIndex;
-        LedCount = ledCount;
+        _ranges = [.. ranges.Where(r => r.Leds > 0)];
+        LedCount = _ranges.Sum(r => r.Leds);
         PinBrightnessToMax(host, port);
     }
 
-    public string Name => $"wled-udp {_endpoint} start={_startIndex}";
+    public string Name => _ranges.Length == 1
+        ? $"wled-udp {_endpoint} start={_ranges[0].Start}+{_ranges[0].Leds}"
+        : $"wled-udp {_endpoint} {_ranges.Length} segments ({LedCount} LEDs)";
 
     public int LedCount { get; }
 
@@ -97,6 +99,23 @@ public sealed class WledUdpSink : IColorSink
         if (colors.Length == 0)
             return;
 
+        // The frame is a flat run of zone colours; each configured LED range consumes the next slice of it.
+        // One packet per range (chunked only when a range exceeds the MTU), so gaps between segments are left
+        // untouched instead of being painted with the neighbouring zone's colour.
+        int consumed = 0;
+        foreach (var range in _ranges)
+        {
+            int available = Math.Min(range.Leds, colors.Length - consumed);
+            if (available <= 0)
+                break;
+
+            SendRange(colors.Slice(consumed, available), range.Start);
+            consumed += available;
+        }
+    }
+
+    void SendRange(ReadOnlySpan<Rgb> colors, int startIndex)
+    {
         const int header = 4;   // protocol, timeout, start index high/low
         int perPacket = (MaxPacketBytes - header) / 3;
 
@@ -105,7 +124,7 @@ public sealed class WledUdpSink : IColorSink
             int count = Math.Min(perPacket, colors.Length - offset);
             _frame[0] = DnRgbProtocol;
             _frame[1] = RealtimeTimeoutSecs;
-            int start = _startIndex + offset;
+            int start = startIndex + offset;
             _frame[2] = (byte)(start >> 8);
             _frame[3] = (byte)start;
 
