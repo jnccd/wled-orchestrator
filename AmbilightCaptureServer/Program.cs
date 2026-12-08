@@ -305,7 +305,9 @@ namespace AmbilightCaptureServer
 {
     internal sealed class CaptureOptions
     {
-        public string Host { get; set; } = "127.0.0.1";
+        // Any interface by default: the orchestrator normally runs on a different machine and pushes the sink,
+        // the zones and repaints over HTTP. Use --host 127.0.0.1 to keep it local.
+        public string Host { get; set; } = "0.0.0.0";
         public int Port { get; set; } = 7800;
         public string Source { get; set; } = "dda";
         public int Display { get; set; }

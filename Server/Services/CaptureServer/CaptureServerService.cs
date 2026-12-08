@@ -28,6 +28,14 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
     /// <summary>Last target pushed per capture server, so the loop stays silent at steady state.</summary>
     readonly Dictionary<string, string> lastPushed = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Capture servers currently being driven. Used to notice servers that should stop.</summary>
+    readonly HashSet<string> activeUrls = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>URLs that already failed, so a retry every 5 s logs once instead of flooding.</summary>
+    readonly HashSet<string> failing = new(StringComparer.OrdinalIgnoreCase);
+
+    string? lastTargetSignature;
+
     public void Start()
     {
         _ = Task.Run(async () =>
@@ -44,33 +52,55 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
     public async Task Reconcile()
     {
-        foreach (var target in BuildTargets())
+        var targets = BuildTargets();
+        var currentUrls = targets.Select(t => t.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Groups that stopped being screen-driven (switched to a theme, moved away, deleted) release their
+        // server. Without this the capture server keeps painting a range that something else now owns - the
+        // strip then shows a fight between two writers.
+        foreach (string stale in activeUrls.Where(u => !currentUrls.Contains(u)).ToList())
+        {
+            activeUrls.Remove(stale);
+            lastPushed.Remove(stale);
+            if (await SendAsync(stale, new { type = "none" }).ConfigureAwait(false))
+                logger.WriteLine($"[capture] {stale}: no screen groups left, told it to stop");
+        }
+
+        foreach (string url in currentUrls)
+            activeUrls.Add(url);
+
+        // Announce the derived targets whenever they change: without this the loop is silent and a wrong
+        // (or unreachable) address looks exactly like "the integration does nothing".
+        string signature = string.Join(";", targets.Select(t => $"{t.Url}|{t.Host}|{t.Start}|{t.Leds}"));
+        if (signature != lastTargetSignature)
+        {
+            lastTargetSignature = signature;
+            if (targets.Count == 0)
+                logger.WriteLine("[capture] no screen group with a capture server address - nothing pushed");
+            else
+                foreach (var t in targets)
+                    logger.WriteLine($"[capture] target {t.Url} -> {t.Host} LEDs {t.Start}..{t.Start + t.Leds - 1}");
+        }
+
+        foreach (var target in targets)
         {
             string key = $"{target.Host}|{target.Port}|{target.Start}|{target.Leds}";
             if (lastPushed.TryGetValue(target.Url, out var previous) && previous == key)
                 continue;
 
-            using var body = JsonContent.Create(new
+            var body = new
             {
                 type = "wled",
                 host = target.Host,
                 port = target.Port,
                 start = target.Start,
                 leds = target.Leds,
-            });
+            };
 
-            using var response = await http
-                .PutAsync($"{target.Url.TrimEnd('/')}/api/sink", body)
-                .ConfigureAwait(false);
-
-            if (response.IsSuccessStatusCode)
+            if (await SendAsync(target.Url, body).ConfigureAwait(false))
             {
                 lastPushed[target.Url] = key;
-                logger.WriteLine($"[capture] {target.Url}: {target.Host} LEDs {target.Start}..{target.Start + target.Leds - 1}");
-            }
-            else
-            {
-                logger.WriteLine($"[capture] {target.Url}: sink push failed ({(int)response.StatusCode})", LogLevel.Warn);
+                logger.WriteLine($"[capture] {target.Url}: sink pushed ({target.Host} LEDs {target.Start}..{target.Start + target.Leds - 1})");
             }
         }
     }
@@ -82,27 +112,55 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
     /// </summary>
     public void RequestRepaint()
     {
-        foreach (string url in ScreenGroupUrls())
+        foreach (string url in activeUrls.ToArray())
         {
             string target = url;
             _ = Task.Run(async () =>
             {
-                try { using var response = await http.PostAsync($"{target.TrimEnd('/')}/api/repaint", null).ConfigureAwait(false); }
+                try
+                {
+                    using var response = await http
+                        .PostAsync($"{target.TrimEnd('/')}/api/repaint", null)
+                        .ConfigureAwait(false);
+                }
                 catch (Exception e) { logger.WriteLine(e, LogLevel.Debug); }
             });
         }
     }
 
-    string[] ScreenGroupUrls()
+    async Task<bool> SendAsync(string url, object body)
     {
-        lock (dataStore.lockject)
+        try
         {
-            return dataStore.Data.Groups
-                .Where(g => g.Source == GroupSource.Screen && !string.IsNullOrWhiteSpace(g.CaptureServerUrl))
-                .Select(g => g.CaptureServerUrl!.Trim())
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            using var content = JsonContent.Create(body);
+            using var response = await http
+                .PutAsync($"{url.TrimEnd('/')}/api/sink", content)
+                .ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                LogFailure(url, $"HTTP {(int)response.StatusCode}");
+                return false;
+            }
+
+            if (failing.Remove(url))
+                logger.WriteLine($"[capture] {url}: reachable again");
+
+            return true;
         }
+        catch (Exception e)
+        {
+            // Warn, not Debug: an unreachable address is the most likely reason this feature "does nothing".
+            LogFailure(url, e.Message);
+            return false;
+        }
+    }
+
+    void LogFailure(string url, string reason)
+    {
+        lastPushed.Remove(url);
+        if (failing.Add(url))
+            logger.WriteLine($"[capture] {url}: cannot reach capture server - {reason}", LogLevel.Warn);
     }
 
     List<(string Url, string Host, int Port, int Start, int Leds)> BuildTargets()

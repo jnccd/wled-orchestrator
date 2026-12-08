@@ -137,7 +137,7 @@ const ThemePicker = () => {
             rightIcon={<ChevronDownIcon />}
           >
             {isScreenSource
-              ? "Screen (capture server)"
+              ? "Capture Server"
               : selectedGroup?.theme?.typeName ?? "None"}
           </MenuButton>
           <MenuList>
@@ -176,7 +176,8 @@ const ThemePicker = () => {
                 changeSourceMutation.mutate({ groupId, source: "Screen" })
               }
             >
-              Screen (capture server)
+              Capture Server
+              {selectedGroup?.captureServerUrl && !isScreenSource ? " (saved)" : ""}
             </MenuItem>
           </MenuList>
         </Menu>

@@ -39,7 +39,16 @@ public class LedSegmentGroup(string Name, List<LedSegment> LedSegments, LedTheme
 
     public ColorRgb? DisplayColor { get; set; } = DisplayColor;
 
-    public bool IsEdited => DisplayColor != null || Theme != null;
+    /// <summary>
+    /// Whether this group carries configuration worth keeping. Empty groups are dropped when their last segment
+    /// leaves, but a group that a user set up must survive that - including a capture-server group, which has no
+    /// theme and whose point is the configured address.
+    /// </summary>
+    public bool IsEdited =>
+        DisplayColor != null
+        || Theme != null
+        || Source != GroupSource.Theme
+        || !string.IsNullOrWhiteSpace(CaptureServerUrl);
 
     public static LedSegmentGroup DefaultGroup => new("Default", [], null, null);
     public static LedSegmentGroup NewGroup => new("New Group", [], null, null);
