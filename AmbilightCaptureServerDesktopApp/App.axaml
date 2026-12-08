@@ -1,0 +1,10 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="AmbilightCaptureServerDesktopApp.App">
+
+  <Application.Styles>
+    <FluentTheme />
+  </Application.Styles>
+  <!-- The tray icon is created in code (LinuxTray on Linux, WindowsTray on Windows), so exactly one exists per
+       platform. -->
+</Application>

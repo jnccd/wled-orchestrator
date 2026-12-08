@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Two targets: on Windows the tray is WinForms' NotifyIcon (see WindowsTray.cs), because Avalonia's Win32
+         tray reported success while the shell never showed an icon. Linux keeps Avalonia's TrayIcon. -->
+    <TargetFrameworks>net8.0;net8.0-windows</TargetFrameworks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+
+    <!-- Exe, like remote-control's DesktopApp: the wrapper echoes every server line to its own stdout, and the
+         launchers start it from a hidden PowerShell host that it inherits - so no console window is visible, exactly
+         as MediaRemote.bat does it. start_console.bat is the deliberate exception. -->
+    <OutputType>Exe</OutputType>
+
+    <AssemblyName>ambilight-capture-desktop</AssemblyName>
+    <RootNamespace>AmbilightCaptureServerDesktopApp</RootNamespace>
+
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+
+    <!-- Avalonia's build-time telemetry writes to %LOCALAPPDATA% and fails the build when that is not writable
+         (sandboxed or otherwise restricted shells). Off: this is a local tool, nothing to report. -->
+    <AvaloniaTelemetryOptOut>true</AvaloniaTelemetryOptOut>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets/**" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net8.0-windows'">
+    <UseWindowsForms>true</UseWindowsForms>
+    <DefineConstants>$(DefineConstants);WINDOWS_TRAY</DefineConstants>
+  </PropertyGroup>
+
+</Project>
