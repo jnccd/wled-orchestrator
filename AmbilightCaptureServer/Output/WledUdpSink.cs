@@ -1,0 +1,141 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace AmbilightCaptureServer.Output;
+
+public interface IColorSink : IDisposable
+{
+    string Name { get; }
+
+    void Send(ReadOnlySpan<Rgb> colors);
+
+    /// <summary>Called when the source stops producing colours (deactivation, source failure).</summary>
+    void Release();
+}
+
+/// <summary>Does nothing; the colours are only served over HTTP.</summary>
+public sealed class NullSink : IColorSink
+{
+    public string Name => "none";
+
+    public void Send(ReadOnlySpan<Rgb> colors) { }
+
+    public void Release() { }
+
+    public void Dispose() { }
+}
+
+/// <summary>
+/// Sends the zone colours to a WLED device over UDP realtime (DNRGB), the same channel the orchestrator uses.
+///
+/// Deliberate choices, learned from the orchestrator's WledCommunicatorService:
+/// - one datagram per frame when the strip fits in the MTU (84 LEDs = 256 bytes), chunked only if not;
+/// - the endpoint is resolved **once** into an IPEndPoint (the string overload re-resolves per send);
+/// - brightness is pinned once at start and never written again, because a `bri` write drops WLED out of
+///   live mode for a frame and that shows up as a flicker;
+/// - the realtime timeout byte is 255 so the picture persists while the screen is static.
+/// </summary>
+public sealed class WledUdpSink : IColorSink
+{
+    const byte DnRgbProtocol = 4;
+    const byte RealtimeTimeoutSecs = 255;
+    const int MaxPacketBytes = 1400;
+
+    readonly Socket _socket = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    readonly IPEndPoint _endpoint;
+    readonly byte[] _frame = new byte[MaxPacketBytes];
+    readonly int _startIndex;
+    readonly object _lock = new();
+
+    public WledUdpSink(string host, int port, int startIndex, int ledCount)
+    {
+        _endpoint = new IPEndPoint(Resolve(host), port);
+        _startIndex = startIndex;
+        LedCount = ledCount;
+        PinBrightnessToMax(host, port);
+    }
+
+    public string Name => $"wled-udp {_endpoint} start={_startIndex}";
+
+    public int LedCount { get; }
+
+    static IPAddress Resolve(string host)
+    {
+        if (IPAddress.TryParse(host, out var ip))
+            return ip;
+        var addresses = Dns.GetHostAddresses(host);
+        return Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork)
+               ?? throw new InvalidOperationException($"no IPv4 address for '{host}'");
+    }
+
+    /// <summary>
+    /// Sets global brightness to max once, so WLED never needs to be told again at runtime.
+    ///
+    /// Fire and forget on purpose: this is a network call to a device that may be slow or absent, and it must never
+    /// stall the caller - a runtime sink swap would otherwise hang an HTTP request for the full timeout.
+    /// </summary>
+    void PinBrightnessToMax(string host, int port)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                var body = new StringContent("{\"bri\":255}", Encoding.UTF8, "application/json");
+                using var response = await http.PostAsync($"http://{host}/json/state", body);
+            }
+            catch
+            {
+                // Not fatal: the device keeps whatever brightness it has. The next send still paints colours.
+            }
+        });
+    }
+
+    public void Send(ReadOnlySpan<Rgb> colors)
+    {
+        if (colors.Length == 0)
+            return;
+
+        const int header = 4;   // protocol, timeout, start index high/low
+        int perPacket = (MaxPacketBytes - header) / 3;
+
+        for (int offset = 0; offset < colors.Length; offset += perPacket)
+        {
+            int count = Math.Min(perPacket, colors.Length - offset);
+            _frame[0] = DnRgbProtocol;
+            _frame[1] = RealtimeTimeoutSecs;
+            int start = _startIndex + offset;
+            _frame[2] = (byte)(start >> 8);
+            _frame[3] = (byte)start;
+
+            int p = header;
+            for (int i = 0; i < count; i++)
+            {
+                var c = colors[offset + i];
+                _frame[p++] = c.R;
+                _frame[p++] = c.G;
+                _frame[p++] = c.B;
+            }
+
+            lock (_lock)
+            {
+                try { _socket.SendTo(_frame.AsSpan(0, p), _endpoint); }
+                catch (SocketException) { /* unreachable device: the next frame retries */ }
+            }
+        }
+    }
+
+    /// <summary>Takes the device out of live mode so it returns to its own effects.</summary>
+    public void Release()
+    {
+        Span<byte> cancel = stackalloc byte[] { DnRgbProtocol, 0 };
+        lock (_lock)
+        {
+            try { _socket.SendTo(cancel, _endpoint); }
+            catch (SocketException) { }
+        }
+    }
+
+    public void Dispose() => _socket.Dispose();
+}

@@ -1,0 +1,332 @@
+using System.Globalization;
+using System.Text.Json;
+using AmbilightCaptureServer;
+using AmbilightCaptureServer.Frames;
+using AmbilightCaptureServer.Output;
+using AmbilightCaptureServer.Zones;
+
+NativeDpi.Enable();   // must precede any capture code; see NativeDpi
+var options = CaptureOptions.Parse(args);
+var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.AddSimpleConsole(o => o.SingleLine = true);
+builder.Logging.SetMinimumLevel(LogLevel.Warning);   // the loop runs at 30 Hz; keep logging off the hot path
+builder.WebHost.UseUrls($"http://{options.Host}:{options.Port}");
+
+var app = builder.Build();
+
+IFrameSource source;
+string? sourceNote = null;
+
+IFrameSource? TryOpen(Func<IFrameSource> factory, string name)
+{
+    try { return factory(); }
+    catch (Exception e)
+    {
+        // A capture backend that cannot open must not take the service down: report it and keep serving.
+        sourceNote = $"{name} unavailable: {e.Message}";
+        Console.Error.WriteLine($"[capture] {sourceNote} - falling back to synthetic");
+        return null;
+    }
+}
+
+source = options.Source.ToLowerInvariant() switch
+{
+    "gdi" => TryOpen(() => new GdiFrameSource(), "gdi") ?? new SyntheticFrameSource(),
+    "dda" => TryOpen(() => new DdaFrameSource(options.Display), "dda") ?? new SyntheticFrameSource(),
+    _ => new SyntheticFrameSource(),
+};
+
+var averager = new ZoneAverager
+{
+    Transfer = options.Transfer switch
+    {
+        "pq" => TransferFunction.Pq,
+        "linear" => TransferFunction.Linear,
+        "srgb" => TransferFunction.Srgb,
+        _ => source.Transfer,
+    },
+};
+if (source.IsDisplayReferred)
+    averager.ForceEncoding(FrameEncoding.Encoded);   // nothing to detect on an 8 bit desktop surface
+else if (averager.Transfer != TransferFunction.Linear)
+    averager.ForceEncoding(FrameEncoding.Linear);    // PQ/sRGB already handled: no encoding guessing on top
+
+var settings = SettingsStore.Load();
+
+// CLI wins over the persisted target, so a one-off test can point elsewhere without editing the file.
+if (options.WledHost is not null)
+{
+    settings.Sink = new SinkSettings
+    {
+        Type = options.Sink,
+        Host = options.WledHost,
+        Port = options.WledPort,
+        Start = options.WledStart,
+        Leds = options.WledLeds,
+    };
+    SettingsStore.Save(settings);
+}
+
+static IColorSink CreateSink(SinkSettings s) =>
+    s.Type.Equals("wled", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(s.Host)
+        ? new WledUdpSink(s.Host, s.Port, s.Start, Math.Max(1, s.Leds))
+        : new NullSink();
+
+IColorSink sink = CreateSink(settings.Sink);
+
+using var pipeline = new CapturePipeline(source, averager, sink, options.Fps, settings.Sink.Leds);
+pipeline.SetColorSettings(settings.Color);
+averager.HdrWhiteNits = options.HdrWhiteNits ?? settings.Color.HdrWhiteNits;
+
+var zones = ResolveZones(options, jsonOptions);
+if (zones is not null)
+    pipeline.SetZones(zones);
+
+if (options.BlitBench)
+{
+    GdiFrameSource.BenchmarkBlitCost();
+    Environment.Exit(0);
+}
+
+if (options.SelfTestSeconds > 0)
+{
+    var zoneSet = ResolveZones(options, jsonOptions) ?? new ZoneSet();
+    var code = SelfTest.Run(source, averager, sink, options.Fps, options.SelfTestSeconds, zoneSet);
+    sink.Release();
+    sink.Dispose();
+    source.Dispose();
+    Environment.Exit(code);
+}
+
+pipeline.Start();
+
+if (options.NoHttp)
+{
+    // Headless: a once-per-second line is the only feedback there is, and it is the actual test signal.
+    var status = new Thread(() =>
+    {
+        long lastFrames = 0;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double lastMs = 0;
+        while (true)
+        {
+            Thread.Sleep(1000);
+            var h = pipeline.GetHealth();
+            var (_, colors, _, _) = pipeline.Snapshot();
+            double nowMs = clock.Elapsed.TotalMilliseconds;
+            long delta = h.Frames - lastFrames;
+            double fps = delta * 1000.0 / Math.Max(1, nowMs - lastMs);
+            lastFrames = h.Frames;
+            lastMs = nowMs;
+            string z0 = colors.Length > 0 ? $"{colors[0].R},{colors[0].G},{colors[0].B}" : "-";
+
+            // A static screen produces no new frames by design (capture is frame-driven, not timer-driven), so
+            // "1.0 fps" there is misleading. Say idle instead.
+            string head = delta == 0 ? "   idle" : $"{fps,5:0.0} fps";
+            Console.WriteLine($"  {head}  frames {h.Frames,6}  {h.LastFrameMs,7:0.0} ms/frame  {h.Format,-14} {averager.Transfer,-6} {h.Encoding,-7}  zones {h.Zones,3}  zone[0] {z0}" +
+                              (h.Note is null ? "" : $"  [{h.Note}]"));
+        }
+    }) { IsBackground = true };
+    status.Start();
+}
+
+app.MapGet("/", () => Results.Content(WebUi.Html, "text/html"));
+
+// Reference image for the editor: one GDI blit on demand, so it works whatever the capture backend is.
+// Prefer the capture backend's own pixels, so the editor shows what the LEDs are sampled from. GDI is the
+// fallback for backends without a preview (synthetic).
+app.MapGet("/api/preview.bmp", () =>
+{
+    var bmp = pipeline.TryGetPreview(960) ?? Preview.CaptureBmp(960);
+    return bmp is null ? Results.Problem("screen capture unavailable") : Results.Bytes(bmp, "image/bmp");
+});
+
+app.MapGet("/api/screen", () =>
+{
+    var (w, h) = Preview.Size();
+    return Results.Json(new { width = w, height = h });
+});
+
+app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
+
+app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZones() }));
+
+// Output target and colour correction, both mutable at runtime so the orchestrator can steer this server.
+app.MapGet("/api/sink", () => Results.Json(settings.Sink));
+
+app.MapPut("/api/sink", (SinkSettings next) =>
+{
+    next.Leds = Math.Max(1, next.Leds);
+    next.Port = next.Port is > 0 and < 65536 ? next.Port : 21324;
+    settings.Sink = next;
+    SettingsStore.Save(settings);
+    pipeline.SetSink(CreateSink(next));
+    pipeline.SetLedCount(next.Leds);
+    return Results.Accepted(value: next);
+});
+
+app.MapGet("/api/color", () => Results.Json(settings.Color));
+
+app.MapPut("/api/color", (ColorSettings next) =>
+{
+    next.Saturation = Math.Clamp(next.Saturation, 0, 4);
+    next.Brightness = Math.Clamp(next.Brightness, 0, 4);
+    next.HueShift = Math.Clamp(next.HueShift, -180, 180);
+    next.HdrWhiteNits = Math.Clamp(next.HdrWhiteNits, 80, 2000);
+    settings.Color = next;
+    SettingsStore.Save(settings);
+    pipeline.SetColorSettings(next);
+    pipeline.SetHdrWhiteNits(next.HdrWhiteNits);
+    return Results.Accepted(value: next);
+});
+
+app.MapPut("/api/zones", (ZoneSet set) =>
+{
+    pipeline.SetZones(set);
+    ZoneStore.Save(set);
+    return Results.Accepted(value: new { zones = set.Zones.Length });
+});
+
+// Binary transport for the hot path: 4 byte sequence + N*3 bytes. The JSON endpoint exists for humans.
+app.MapGet("/api/colors.bin", () =>
+{
+    var (seq, colors, _, _) = pipeline.Snapshot();
+    var buffer = new byte[4 + colors.Length * 3];
+    BitConverter.TryWriteBytes(buffer.AsSpan(0, 4), (uint)seq);
+    for (int i = 0; i < colors.Length; i++)
+    {
+        buffer[4 + i * 3] = colors[i].R;
+        buffer[5 + i * 3] = colors[i].G;
+        buffer[6 + i * 3] = colors[i].B;
+    }
+
+    return Results.Bytes(buffer, "application/octet-stream");
+});
+
+app.MapGet("/api/colors", () =>
+{
+    var (seq, colors, atMs, _) = pipeline.Snapshot();
+    return Results.Json(new ColorsJson(seq, Math.Round(atMs, 1), averager.EncodingLabel, colors));
+});
+
+Console.WriteLine($"wledorch-capture listening on http://{options.Host}:{options.Port}");
+Console.WriteLine($"  source   : {source.Name} ({source.Width}x{source.Height}, readback {source.Readback})");
+Console.WriteLine($"  sink     : {sink.Name}");
+Console.WriteLine($"  target   : {options.Fps:0} fps");
+if (source is DdaFrameSource ddaInfo)
+    Console.WriteLine($"  output   : {ddaInfo.OutputInfo}");
+
+if (sourceNote is not null)
+    Console.WriteLine($"  note     : {sourceNote}");
+
+if (options.NoHttp)
+{
+    Console.WriteLine("http disabled (--no-http), Ctrl+C to stop");
+    await WaitForShutdown();
+}
+else
+{
+    try
+    {
+        await app.RunAsync();
+    }
+    catch (Exception e) when (e is System.IO.IOException or System.Net.Sockets.SocketException)
+    {
+        // A port that cannot be bound (Hyper-V/WinNAT excluded ranges, another listener, policy) must not stop
+        // the capture loop: sending colours to WLED needs no socket of our own.
+        Console.Error.WriteLine($"[http] cannot bind {options.Host}:{options.Port}: {e.Message}");
+        Console.Error.WriteLine("[http] capture continues headless. Check reserved ranges with:");
+        Console.Error.WriteLine("[http]   netsh int ipv4 show excludedportrange protocol=tcp");
+        Console.Error.WriteLine("[http] or pick another port with --port <n>.");
+        await WaitForShutdown();
+    }
+}
+
+static Task WaitForShutdown()
+{
+    var tcs = new TaskCompletionSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; tcs.TrySetResult(); };
+    AppDomain.CurrentDomain.ProcessExit += (_, _) => tcs.TrySetResult();
+    return tcs.Task;
+}
+
+static ZoneSet? ResolveZones(CaptureOptions options, JsonSerializerOptions jsonOptions)
+{
+    // Precedence: the layout edited in the web UI wins over CLI defaults, because it is the one the user tuned.
+    var persisted = ZoneStore.Load();
+    if (persisted is { Zones.Length: > 0 })
+        return persisted;
+
+    if (options.ZonesFile is not null && File.Exists(options.ZonesFile))
+        return JsonSerializer.Deserialize<ZoneSet>(File.ReadAllText(options.ZonesFile), jsonOptions);
+
+    if (options.Layout.Equals("ring", StringComparison.OrdinalIgnoreCase))
+        return ZoneLayouts.Ring(options.WledLeds, options.RingBand);
+
+    return null;
+}
+
+namespace AmbilightCaptureServer
+{
+    internal sealed class CaptureOptions
+    {
+        public string Host { get; set; } = "127.0.0.1";
+        public int Port { get; set; } = 7779;
+        public string Source { get; set; } = "synthetic";
+        public int Display { get; set; }
+        public double Fps { get; set; } = 30;
+        public string Sink { get; set; } = "none";
+        public string? WledHost { get; set; }
+        public int WledPort { get; set; } = 21324;
+        public int WledStart { get; set; }
+        public int WledLeds { get; set; } = 84;
+        public string? ZonesFile { get; set; }
+        public string Layout { get; set; } = "none";
+        public double RingBand { get; set; } = 0.06;
+        public int Tile { get; set; } = 64;
+        public int SelfTestSeconds { get; set; }
+        public string Transfer { get; set; } = "auto";
+        public double? HdrWhiteNits { get; set; }
+        public bool NoHttp { get; set; }
+        public bool BlitBench { get; set; }
+
+        public static CaptureOptions Parse(string[] args)
+        {
+            var o = new CaptureOptions();
+            int i = 0;
+            for (; i < args.Length; i++)
+            {
+                switch (args[i].ToLowerInvariant())
+                {
+                    case "--host": o.Host = Next(); break;
+                    case "--port": o.Port = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--source": o.Source = Next(); break;
+                    case "--display": o.Display = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--fps": o.Fps = double.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--sink": o.Sink = Next(); break;
+                    case "--wled-host": o.WledHost = Next(); break;
+                    case "--wled-port": o.WledPort = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--wled-start": o.WledStart = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--wled-leds": o.WledLeds = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--zones": o.ZonesFile = Next(); break;
+                    case "--layout": o.Layout = Next(); break;
+                    case "--ring-band": o.RingBand = double.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--tile": o.Tile = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--selftest": o.SelfTestSeconds = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--transfer": o.Transfer = Next(); break;
+                    case "--hdr-white": o.HdrWhiteNits = double.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--no-http": o.NoHttp = true; break;
+                    case "--blit-bench": o.BlitBench = true; break;
+                    default: throw new ArgumentException($"unknown option: {args[i]}");
+                }
+            }
+
+            return o;
+
+            string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
+        }
+    }
+}

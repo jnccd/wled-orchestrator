@@ -1,0 +1,386 @@
+using AmbilightCaptureServer.Zones;
+using SharpGen.Runtime;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+namespace AmbilightCaptureServer.Frames;
+
+/// <summary>
+/// Windows capture via DXGI Desktop Duplication, reading back **only the zone rectangles**.
+///
+/// This is the efficient backend: the duplicated surface is borrowed from the compositor (no copy, no VRAM), the
+/// per-zone copies are GPU operations, and the only CPU readback is a single Map of one small staging texture.
+/// Decoding and averaging then cost three adds per sampled pixel.
+///
+/// Frames where <c>LastPresentTime == 0</c> carry no new desktop image (a pointer-only update) and are dropped.
+/// That is the documented contract and also the trigger for the HDR flicker seen with Hyperion 2.2.x: such a
+/// frame can arrive in the other encoding, which the eye reads as a global brightness flip.
+///
+/// Built on Vortice.Windows; the hand-rolled vtable version of this file was replaced because Map on the
+/// immediate context was rejected on some driver stacks.
+/// </summary>
+public sealed unsafe class DdaFrameSource : IFrameSource
+{
+    const int TileSize = 64;
+
+    IDXGIFactory1? _factory;
+    IDXGIAdapter1? _adapter;
+    IDXGIOutput? _output;
+    IDXGIOutput1? _output1;
+    ID3D11Device? _device;
+    ID3D11DeviceContext? _context;
+    IDXGIOutputDuplication? _duplication;
+    ID3D11Texture2D? _staging;
+
+    (int X, int Y, int W, int H, int CellX, int CellY)[] _tiles = [];
+    int _columns;
+    int _stagingW, _stagingH;
+
+    bool _frameHeld;
+    bool _mapped;
+    IntPtr _mappedData;
+    int _mappedPitch;
+    uint _sourceFormat;
+    int _consecutiveFailures;
+
+    // Preview: encoded on the capture thread, from the same surface the zones come from.
+    volatile bool _previewRequested;
+    int _previewMaxWidth = 960;
+    byte[]? _previewBmp;
+    ID3D11Texture2D? _fullStaging;
+    int _fullStagingW, _fullStagingH;
+    uint _fullStagingFormat;
+
+    public DdaFrameSource(int display = 0)
+    {
+        Display = display;
+        Open();
+    }
+
+    public int Display { get; }
+
+    /// <summary>
+    /// The output's real mode and colour space, e.g. "1920x1080 SDR" or "3840x2160 HDR10".
+    ///
+    /// This is what tells the two failure cases apart: an HDR desktop that reports Bgra8 means Windows is handing
+    /// out the 8 bit composition (the washed-out case), while 1080p SDR usually means an exclusive-fullscreen app
+    /// changed the display mode and bypassed the compositor, which no desktop capture can see through.
+    /// </summary>
+    public string OutputInfo { get; private set; } = "unknown";
+
+    public string Name => $"dxgi-dda display={Display}";
+
+    public string Readback => "d3d11-map";
+
+    public FrameFormat Format { get; private set; } = FrameFormat.Bgra8;
+
+    public bool IsDisplayReferred => false;   // HDR float surface: the encoding has to be classified per frame
+
+    public TransferFunction Transfer { get; private set; } = TransferFunction.Linear;
+
+    public int Width { get; private set; }
+
+    public int Height { get; private set; }
+
+    public long SkippedNoContentFrames { get; private set; }
+
+    public string? LastError { get; private set; }
+
+    void Open()
+    {
+        _factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        _factory.EnumAdapters1(0u, out IDXGIAdapter1 adapter1);
+        _adapter = adapter1;
+        _adapter.EnumOutputs((uint)Display, out IDXGIOutput outOutput);
+        _output = outOutput;
+        _output1 = _output.QueryInterface<IDXGIOutput1>();
+
+        var outputDesc = _output.Description;
+        Width = outputDesc.DesktopCoordinates.Right - outputDesc.DesktopCoordinates.Left;
+        Height = outputDesc.DesktopCoordinates.Bottom - outputDesc.DesktopCoordinates.Top;
+
+        try
+        {
+            using var output6 = _output.QueryInterfaceOrNull<IDXGIOutput6>();
+            if (output6 is not null)
+            {
+                var desc1 = output6.Description1;
+                bool pq = desc1.ColorSpace is ColorSpaceType.RgbFullG2084NoneP2020
+                                          or ColorSpaceType.RgbStudioG2084NoneP2020;
+                bool scRgb = desc1.ColorSpace is ColorSpaceType.RgbFullG10NoneP709;
+                bool hdr = pq || scRgb;
+
+                // A PQ composition surface carries ST.2084 code values, not linear light. Treating those as
+                // linear is what made everything overbright: mid-grey sits near 0.5 in PQ but 0.18 in linear.
+                // Measured on a PQ desktop: the duplicated float surface already carries display-referred
+                // codes, so it must be passed through. Use --transfer pq to apply the ST.2084 EOTF instead,
+                // or --transfer linear for an scRGB surface.
+                // The output colour space describes the DISPLAY (PQ here), not the duplication surface: DWM
+                // composes in scRGB and converts to PQ at scanout, so an FP16 frame is always scRGB linear
+                // (1.0 = 80 nits). The desktop SDR white is folded in via HdrWhiteNits.
+                Transfer = TransferFunction.Linear;
+                OutputInfo = $"{Width}x{Height} {(hdr ? "HDR" : "SDR")} {desc1.ColorSpace} {desc1.BitsPerColor}bpc";
+            }
+            else
+            {
+                OutputInfo = $"{Width}x{Height} (no IDXGIOutput6)";
+            }
+        }
+        catch (Exception e)
+        {
+            OutputInfo = $"{Width}x{Height} (colour space unavailable: {e.Message})";
+        }
+
+        // Vortice exposes the convenience overload: it returns the device and derives the immediate context.
+        _device = D3D11.D3D11CreateDevice(
+            DriverType.Hardware,
+            DeviceCreationFlags.BgraSupport,
+            FeatureLevel.Level_11_0);
+
+        _context = _device.ImmediateContext;
+
+        // DuplicateOutput returns the 8 bit composition even on an HDR desktop, which is what made the colours
+        // washed out. IDXGIOutput5::DuplicateOutput1 lets us name the formats we can handle, and the OS then
+        // delivers the scRGB float surface.
+        _duplication = TryDuplicateFloat() ?? _output1.DuplicateOutput(_device!);
+    }
+
+    IDXGIOutputDuplication? TryDuplicateFloat()
+    {
+        try
+        {
+            using var output5 = _output1!.QueryInterfaceOrNull<IDXGIOutput5>();
+            if (output5 is null)
+                return null;
+
+            return output5.DuplicateOutput1(_device!, new[] { Vortice.DXGI.Format.R16G16B16A16_Float, Vortice.DXGI.Format.B8G8R8A8_UNorm });
+        }
+        catch
+        {
+            // Older outputs or drivers without DXGI 1.5: the 8 bit path still works, just without HDR.
+            return null;
+        }
+    }
+
+    /// <summary>Creates the tile-grid staging texture once the zone count (and the surface format) are known.</summary>
+    void EnsureStaging(int zoneCount, uint sourceFormat)
+    {
+        if (_staging is not null && _tiles.Length == zoneCount && _sourceFormat == sourceFormat)
+            return;
+
+        _sourceFormat = sourceFormat;
+        Format = sourceFormat switch
+        {
+            10 => FrameFormat.Rgba16Float,      // R16G16B16A16_FLOAT
+            24 => FrameFormat.Rgb10a2,          // R10G10B10A2_UNORM
+            28 => FrameFormat.Rgba8,            // R8G8B8A8_UNORM
+            _ => FrameFormat.Bgra8,
+        };
+
+        _columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(zoneCount)));
+        int rows = Math.Max(1, (int)Math.Ceiling((double)zoneCount / _columns));
+        _stagingW = _columns * TileSize;
+        _stagingH = rows * TileSize;
+
+        _staging?.Dispose();
+        _staging = _device!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)_stagingW,
+            Height = (uint)_stagingH,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = (Vortice.DXGI.Format)sourceFormat,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Staging,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.Read,
+            MiscFlags = ResourceOptionFlags.None,
+        });
+
+        _tiles = new (int, int, int, int, int, int)[zoneCount];
+    }
+
+    public bool TryBeginFrame(ReadOnlySpan<Zone> zones)
+    {
+        LastError = null;
+
+        Result acquired = default;
+        OutduplFrameInfo info = default;
+        IDXGIResource? resource = null;
+        try
+        {
+            acquired = _duplication!.AcquireNextFrame(10u, out info, out resource);
+        }
+        catch (SharpGenException e)
+        {
+            LastError = e.Message;
+            if (++_consecutiveFailures > 300)
+                throw new InvalidOperationException($"AcquireNextFrame keeps failing: {e.Message}");
+            return false;
+        }
+
+        if (acquired.Failure)
+        {
+            _consecutiveFailures++;
+            LastError = acquired.ToString();
+            return false;
+        }
+
+        _consecutiveFailures = 0;
+        _frameHeld = true;
+
+        try
+        {
+            using ID3D11Texture2D texture = resource!.QueryInterface<ID3D11Texture2D>();
+            var desc = texture.Description;
+            EnsureStaging(zones.Length, (uint)desc.Format);
+
+            // Only the pointer moved: no new desktop image. Dropping these is the flicker fix.
+            if (info.LastPresentTime == 0)
+            {
+                SkippedNoContentFrames++;
+                return false;
+            }
+
+            for (int i = 0; i < zones.Length; i++)
+            {
+                int cellX = (i % _columns) * TileSize;
+                int cellY = (i / _columns) * TileSize;
+                var rect = zones[i].ToPixelRect((int)desc.Width, (int)desc.Height);
+                if (rect is null)
+                {
+                    _tiles[i] = (0, 0, 0, 0, cellX, cellY);
+                    continue;
+                }
+
+                int w = Math.Clamp((int)rect.Value.W, 1, TileSize);
+                int h = Math.Clamp((int)rect.Value.H, 1, TileSize);
+                int x = Math.Clamp((int)rect.Value.X + ((int)rect.Value.W - w) / 2, 0, (int)desc.Width - w);
+                int y = Math.Clamp((int)rect.Value.Y + ((int)rect.Value.H - h) / 2, 0, (int)desc.Height - h);
+
+                _context!.CopySubresourceRegion(
+                    _staging!, 0u, (uint)cellX, (uint)cellY, 0u,
+                    texture, 0u,
+                    new Box { Left = x, Top = y, Front = 0, Right = x + w, Bottom = y + h, Back = 1 });
+
+                _tiles[i] = (x, y, w, h, cellX, cellY);
+            }
+
+            if (_previewRequested)
+            {
+                _previewRequested = false;
+                try { _previewBmp = CaptureFullFrame(texture, desc, _previewMaxWidth); }
+                catch { /* preview is optional: never fail a frame because of it */ }
+            }
+
+            _context!.Map(_staging!, 0u, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped);
+            _mappedData = mapped.DataPointer;
+            _mappedPitch = (int)mapped.RowPitch;
+            _mapped = true;
+            return true;
+        }
+        finally
+        {
+            if (!_mapped)
+                EndFrameCore();
+        }
+    }
+
+    public FrameRef GetZoneFrame(int index)
+    {
+        var tile = _tiles[index];
+        if (tile.W == 0 || _mappedData == IntPtr.Zero)
+            return default;
+
+        int bytesPerPixel = Format == FrameFormat.Rgba16Float ? 8 : 4;
+        byte* origin = (byte*)_mappedData
+                       + (long)tile.CellY * _mappedPitch
+                       + (long)tile.CellX * bytesPerPixel;
+
+        return new FrameRef(origin, tile.W, tile.H, _mappedPitch, Format);
+    }
+
+    public bool TryCapturePreview(int maxWidth, out byte[]? bmp)
+    {
+        _previewMaxWidth = maxWidth;
+        _previewRequested = true;
+        bmp = _previewBmp;
+        return bmp is not null;
+    }
+
+    /// <summary>
+    /// Copies the whole duplicated surface once and encodes it. On demand only (the editor polls at ~1 Hz), and it
+    /// costs one ~33-66 MB copy - which is exactly why the steady-state path copies zone tiles instead.
+    /// </summary>
+    byte[]? CaptureFullFrame(ID3D11Texture2D source, Texture2DDescription desc, int maxWidth)
+    {
+        if (_fullStaging is null
+            || _fullStagingW != (int)desc.Width
+            || _fullStagingH != (int)desc.Height
+            || _fullStagingFormat != (uint)desc.Format)
+        {
+            _fullStaging?.Dispose();
+            _fullStaging = _device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = desc.Width,
+                Height = desc.Height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = desc.Format,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None,
+            });
+            _fullStagingW = (int)desc.Width;
+            _fullStagingH = (int)desc.Height;
+            _fullStagingFormat = (uint)desc.Format;
+        }
+
+        _context!.CopyResource(_fullStaging, source);
+        _context.Map(_fullStaging!, 0u, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped);
+        try
+        {
+            return BmpWriter.Write((byte*)mapped.DataPointer, (int)desc.Width, (int)desc.Height,
+                (int)mapped.RowPitch, Format, Transfer, maxWidth);
+        }
+        finally
+        {
+            _context.Unmap(_fullStaging!, 0u);
+        }
+    }
+
+    public void EndFrame() => EndFrameCore();
+
+    void EndFrameCore()
+    {
+        if (_mapped)
+        {
+            _context?.Unmap(_staging!, 0u);
+            _mapped = false;
+            _mappedData = IntPtr.Zero;
+        }
+
+        if (_frameHeld)
+        {
+            _duplication?.ReleaseFrame();
+            _frameHeld = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        try { EndFrameCore(); } catch { /* shutting down */ }
+        _staging?.Dispose();
+        _duplication?.Dispose();
+        _output1?.Dispose();
+        _output?.Dispose();
+        _adapter?.Dispose();
+        _factory?.Dispose();
+        _context?.Dispose();
+        _device?.Dispose();
+    }
+}

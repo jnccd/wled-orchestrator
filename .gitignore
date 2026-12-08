@@ -365,3 +365,5 @@ FodyWeavers.xsd
 .direnv/
 
 **.lscache
+# one-off capture diagnostics; superseded by AmbilightCaptureServer diagnostics
+tools/
