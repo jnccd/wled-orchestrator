@@ -23,7 +23,9 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
 
     static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(5);
 
-    readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(3) };
+    // Generous: a LAN round trip is milliseconds, so a timeout here means the packet went nowhere (firewall,
+    // AAAA record with nothing listening, wrong host) rather than "the box is slow".
+    readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
     /// <summary>Last target pushed per capture server, so the loop stays silent at steady state.</summary>
     readonly Dictionary<string, string> lastPushed = new(StringComparer.OrdinalIgnoreCase);
@@ -161,8 +163,15 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
     void LogFailure(string url, string reason)
     {
         lastPushed.Remove(url);
-        if (failing.Add(url))
-            logger.WriteLine($"[capture] {url}: cannot reach capture server - {reason}", LogLevel.Warn);
+        if (!failing.Add(url))
+            return;
+
+        // Say what to check: this failure mode is almost always the network, not the capture server.
+        logger.WriteLine(
+            $"[capture] {url}: cannot reach capture server - {reason}. " +
+            "Check from this machine: curl -sS -m 5 " + url.TrimEnd('/') + "/api/health " +
+            "(firewall, hostname resolution, or an IPv6 address with nothing listening)",
+            LogLevel.Warn);
     }
 
     List<(string Url, string Host, int Port, int Start, int Leds)> BuildTargets()
