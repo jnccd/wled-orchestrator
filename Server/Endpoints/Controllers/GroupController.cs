@@ -114,6 +114,26 @@ public class GroupController : ControllerBase
         return Results.Accepted();
     }
 
+    /// <summary>Sets the capture server a screen group is driven by (null clears it).</summary>
+    [HttpPut("{groupId}/captureserver")]
+    public IResult PutCaptureServer(
+        [FromServices] DataStoreService dataStore,
+        [Required] string groupId,
+        [FromBody] string? url)
+    {
+        lock (dataStore.lockject)
+        {
+            var group = dataStore.Data.Groups.FirstOrDefault(x => x.Id == Guid.Parse(groupId));
+            if (group == null)
+                return Results.NotFound("The GroupId was not found in any groups!");
+
+            group.CaptureServerUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
+            dataStore.Save();
+        }
+
+        return Results.Accepted();
+    }
+
     [HttpGet("{groupId}/theme-preview")]
     [ProducesResponseType(typeof(string), 200, "image/png")]
     public IActionResult GetThemePreview(

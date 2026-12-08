@@ -50,7 +50,6 @@ export interface components {
   schemas: {
     DataStoreRoot: {
       activated?: boolean;
-      captureServerUrl?: string | null;
       groups?: components["schemas"]["LedSegmentGroup"][];
     };
     GroupSource: "Theme" | "Screen";
@@ -66,6 +65,7 @@ export interface components {
       displayColor?: components["schemas"]["ColorRgb"] | null;
       isEdited?: boolean;
       source?: components["schemas"]["GroupSource"];
+      captureServerUrl?: string | null;
     };
     LedSegment: {
       wledServerAddress?: string;

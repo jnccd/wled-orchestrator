@@ -26,6 +26,12 @@ public class LedSegmentGroup(string Name, List<LedSegment> LedSegments, LedTheme
     /// </summary>
     public GroupSource Source { get; set; } = GroupSource.Theme;
 
+    /// <summary>
+    /// Base URL of the AmbilightCaptureServer driving this group, e.g. http://127.0.0.1:7800. It lives on the group
+    /// because it is part of that group's configuration - two groups may use different servers.
+    /// </summary>
+    public string? CaptureServerUrl { get; set; }
+
     // Last settings this group used for each theme type, keyed by the JSON type discriminator
     // (e.g. "ledThemeDaylight"). Picking a type again in the editor restores them instead of
     // resetting every parameter to its default.

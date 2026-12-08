@@ -82,13 +82,18 @@ export const putGroupSource = (args: {
     })
     .then((res) => res.data);
 
-// Global: where the capture server listens. The orchestrator pushes the LED range to it on its own,
-// so this is the only address that has to be configured here.
-export const putCaptureServerUrl = (args: { url: string | null }) =>
+// Per group, like the theme parameters: this group's capture server. The orchestrator derives the LED
+// range from the group's segments and pushes it, so the address is the only thing configured here.
+export const putGroupCaptureServerUrl = (args: {
+  groupId: string;
+  url: string | null;
+}) =>
   apiClient
-    .put(`/state/captureserver`, JSON.stringify(args.url ?? ""), {
-      headers: { "Content-Type": "application/json" },
-    })
+    .put(
+      `/state/groups/${args.groupId}/captureserver`,
+      JSON.stringify(args.url ?? ""),
+      { headers: { "Content-Type": "application/json" } }
+    )
     .then((res) => res.data);
 
 export const deleteGroup = (args: { groupId: string }) =>

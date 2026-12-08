@@ -1,8 +1,9 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   getThemeTypes,
   getWledOrchState,
-  putCaptureServerUrl,
+  putGroupCaptureServerUrl,
   putGroupSource,
   setGroupTheme,
   wledOrchStateQueryKey,
@@ -21,6 +22,57 @@ import {
 import { ChevronDownIcon } from "@chakra-ui/icons";
 import { useSelectedGroupStore } from "../../hooks/useLocalStore";
 import { readProperty } from "../../utils/untypedPropertyAccess";
+
+// Kept as its own component and mounted with the group id as key, so switching groups gives it fresh
+// local state instead of keeping the previous group's draft in the box.
+const CaptureServerField = ({
+  groupId,
+  savedUrl,
+}: {
+  groupId: string;
+  savedUrl: string | null | undefined;
+}) => {
+  const queryClient = useQueryClient();
+  const [url, setUrl] = useState(savedUrl ?? "");
+  const mutation = useMutation({
+    mutationFn: putGroupCaptureServerUrl,
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: [wledOrchStateQueryKey] }),
+  });
+
+  const saved = savedUrl ?? "";
+  const dirty = url.trim() !== saved;
+  const apply = () => mutation.mutate({ groupId, url: url.trim() || null });
+
+  return (
+    <HStack spacing={2}>
+      <Text fontSize={"0.9rem"} opacity={0.8}>
+        Capture server:
+      </Text>
+      <Input
+        size="sm"
+        width={"16rem"}
+        placeholder="http://127.0.0.1:7800"
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && dirty) apply();
+        }}
+      />
+      <Button
+        size="sm"
+        onClick={apply}
+        isDisabled={!dirty}
+        isLoading={mutation.isPending}
+      >
+        Apply
+      </Button>
+      <Text fontSize={"0.8rem"} opacity={dirty ? 0.9 : 0.55}>
+        {dirty ? "unsaved" : saved ? "saved" : "not set"}
+      </Text>
+    </HStack>
+  );
+};
 
 const ThemePicker = () => {
   // React Query setup
@@ -41,10 +93,6 @@ const ThemePicker = () => {
   });
   const changeSourceMutation = useMutation({
     mutationFn: putGroupSource,
-    onSuccess: invalidateState,
-  });
-  const changeCaptureServerMutation = useMutation({
-    mutationFn: putCaptureServerUrl,
     onSuccess: invalidateState,
   });
 
@@ -69,8 +117,7 @@ const ThemePicker = () => {
   // Picking a theme also claims the group back from the capture server, so the two writers can never
   // both drive the same LEDs.
   const chooseTheme = (newTheme: unknown) => {
-    if (isScreenSource)
-      changeSourceMutation.mutate({ groupId, source: "Theme" });
+    if (isScreenSource) changeSourceMutation.mutate({ groupId, source: "Theme" });
     changeThemeMutation.mutate({ groupId, newTheme });
   };
 
@@ -79,7 +126,8 @@ const ThemePicker = () => {
     <VStack spacing={3} align={"center"}>
       <HStack justifyContent={"center"} flexWrap={"wrap"}>
         <Text as="b" fontSize={fontSize}>
-          The theme of group '{selectedGroup?.name}' is{" "}
+          {isScreenSource ? "The source of group" : "The theme of group"}{" "}
+          '{selectedGroup?.name}' is{" "}
         </Text>
         <Menu>
           <MenuButton
@@ -94,14 +142,18 @@ const ThemePicker = () => {
           </MenuButton>
           <MenuList>
             {/* "None" (= no theme) is a valid state, e.g. a freshly created group starts without one. */}
-            <MenuItem isDisabled={!isScreenSource && !selectedGroup?.theme} onClick={() => chooseTheme(null)}>
+            <MenuItem
+              isDisabled={!isScreenSource && !selectedGroup?.theme}
+              onClick={() => chooseTheme(null)}
+            >
               None
             </MenuItem>
             {themeTypesQuery.data?.themes?.map((x) => {
               const stashedTheme = x.typeDiscriminator
                 ? themeStash[x.typeDiscriminator]
                 : undefined;
-              const isCurrent = !isScreenSource && x.typeDiscriminator === currentThemeType;
+              const isCurrent =
+                !isScreenSource && x.typeDiscriminator === currentThemeType;
               return (
                 <MenuItem
                   key={x.name}
@@ -120,7 +172,9 @@ const ThemePicker = () => {
             {/* Not a theme: the capture server grabs the screen and drives these segments directly. */}
             <MenuItem
               isDisabled={isScreenSource}
-              onClick={() => changeSourceMutation.mutate({ groupId, source: "Screen" })}
+              onClick={() =>
+                changeSourceMutation.mutate({ groupId, source: "Screen" })
+              }
             >
               Screen (capture server)
             </MenuItem>
@@ -130,22 +184,14 @@ const ThemePicker = () => {
           .
         </Text>
       </HStack>
-      <HStack spacing={2}>
-        <Text fontSize={"0.9rem"} opacity={0.8}>
-          Capture server:
-        </Text>
-        <Input
-          size="sm"
-          width={"18rem"}
-          placeholder="http://127.0.0.1:7800"
-          defaultValue={wledOrchStateQuery.data?.captureServerUrl ?? ""}
-          onBlur={(e) => {
-            const url = e.target.value.trim();
-            if (url !== (wledOrchStateQuery.data?.captureServerUrl ?? ""))
-              changeCaptureServerMutation.mutate({ url: url || null });
-          }}
+      {/* Only shown for the group that actually uses a capture server, like the theme's own parameters. */}
+      {isScreenSource && (
+        <CaptureServerField
+          key={groupId}
+          groupId={groupId}
+          savedUrl={selectedGroup?.captureServerUrl}
         />
-      </HStack>
+      )}
     </VStack>
   );
 };

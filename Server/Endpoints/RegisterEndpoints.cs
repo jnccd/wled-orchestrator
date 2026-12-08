@@ -15,18 +15,6 @@ public static class RegisterEndpoints
             [FromServices] DataStoreService dataStore, IOptions<JsonOptions> jsonOptions) =>
             Results.Json(dataStore.Data, jsonOptions.Value.JsonSerializerOptions));
 
-        app.MapPut("/state/captureserver", (
-            [FromServices] DataStoreService dataStore,
-            [FromBody] string? url) =>
-        {
-            lock (dataStore.lockject)
-            {
-                dataStore.Data.CaptureServerUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
-                dataStore.Save();
-            }
-
-            return Results.Accepted();
-        });
 
         app.MapPut("/state/activated", (
             [FromServices] DataStoreService dataStore,
