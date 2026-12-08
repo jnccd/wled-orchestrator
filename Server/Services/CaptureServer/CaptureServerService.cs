@@ -66,7 +66,7 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         {
             activeUrls.Remove(stale);
             lastPushed.Remove(stale);
-            if (await SendAsync(stale, new { type = "none" }).ConfigureAwait(false))
+            if (await SendAsync(stale, null, "/api/stop").ConfigureAwait(false))
                 logger.WriteLine($"[capture] {stale}: no screen groups left, told it to stop");
         }
 
@@ -101,7 +101,7 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
                 leds = target.Leds,
             };
 
-            if (await SendAsync(target.Url, body).ConfigureAwait(false))
+            if (await SendAsync(target.Url, body, "/api/sink").ConfigureAwait(false))
             {
                 lastPushed[target.Url] = key;
                 logger.WriteLine($"[capture] {target.Url}: sink pushed ({target.Host} LEDs {target.Start}..{target.Start + target.Leds - 1})");
@@ -132,14 +132,14 @@ public class CaptureServerService(DataStoreService dataStore, LoggerService logg
         }
     }
 
-    async Task<bool> SendAsync(string url, object body)
+    async Task<bool> SendAsync(string url, object? body, string path)
     {
         try
         {
-            using var content = JsonContent.Create(body);
-            using var response = await http
-                .PutAsync($"{url.TrimEnd('/')}/api/sink", content)
-                .ConfigureAwait(false);
+            using var content = body is null ? null : JsonContent.Create(body);
+            using var response = body is null
+                ? await http.PostAsync($"{url.TrimEnd('/')}{path}", null).ConfigureAwait(false)
+                : await http.PutAsync($"{url.TrimEnd('/')}{path}", content).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {

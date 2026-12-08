@@ -160,6 +160,15 @@ app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
 app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZones() }));
 
 // What the sampler actually uses (after black-bar remapping); the editor draws these as outlines.
+// Transient stop: silences the output without rewriting settings.json. PUT /api/sink is configuration and
+// persists, so using it to say "stop for now" left the capture server booting with no sink at all.
+app.MapPost("/api/stop", () =>
+{
+    pipeline.SetSink(CreateSink(new SinkSettings()));
+    Console.WriteLine("  sink     : stopped by orchestrator (settings kept)");
+    return Results.Accepted();
+});
+
 app.MapPost("/api/repaint", () =>
 {
     pipeline.RequestRepaint();
