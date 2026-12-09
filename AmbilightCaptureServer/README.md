@@ -50,6 +50,7 @@ Then:
 curl http://127.0.0.1:7800/api/health
 curl http://127.0.0.1:7800/api/colors        # JSON, for humans
 curl http://127.0.0.1:7800/api/colors.bin    # 4 byte seq + N*3 bytes, for the orchestrator
+curl http://127.0.0.1:7800/api/ledframe      # the frame sent to the strip: one [r,g,b] per layout LED
 ```
 
 Push a new zone table:
@@ -147,6 +148,19 @@ is one small `Map` - that backend is written but currently blocked on a `Map` in
 | `--wled-start` / `--wled-leds` | 0 / 84 | LED range the zones map onto |
 | `--selftest` | 0 | run N seconds in-process, no web host |
 | `--scan-map` | off | diagnostic: probe context slots for D3D11 `Map` (can fault) |
+
+## The layout LED count
+
+`zones.json` records `ledCount`: how many LEDs the layout was authored for. That is what makes dark ends possible -
+zones for LEDs 2..81 of an 84 LED strip leave 0, 1, 82 and 83 black, because the pattern is exactly that long and is
+handed 1:1 to a strip of the same length. Without it the length could only be inferred from the highest zone index,
+which stretched the picture over the LEDs the layout leaves dark.
+
+A strip longer than `ledCount` still works: the pattern is resampled up to the segment's length (and down for a
+shorter one), so the whole layout stretches into whatever the output drives.
+
+The editor records `ledCount` when you generate a ring (the ring panel's **LEDs** field). Older `zones.json` files
+without it keep the old inference until the layout is regenerated or the field is added by hand.
 
 ## Zone table
 

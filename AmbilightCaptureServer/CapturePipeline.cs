@@ -22,6 +22,7 @@ public sealed class CapturePipeline : IDisposable
     readonly object _lock = new();
 
     Zone[] _zones = [];
+    ZoneSet _zoneSet = new();
     Rgb[] _working = [];
     Rgb[] _published = [];
     long _seq;
@@ -79,12 +80,16 @@ public sealed class CapturePipeline : IDisposable
         lock (_lock)
         {
             _zones = zones;
+            _zoneSet = set;
             _indexedByLed = zones.Any(z => z.Led is not null);
 
-        // With per-LED zones the pattern length is defined by the zones themselves, not by the outputs: each
-        // output mirrors this pattern and resamples it, so a longer strip simply shows more of the same picture.
-        if (_indexedByLed)
-            _ledCount = Math.Max(1, zones.Max(z => z.Led!.Value) + 1);
+            // The pattern length is the layout's own LED count, not the highest index in use: a layout that leaves
+            // the ends dark has to keep them dark, so the strip must not be resampled onto indices that hold no
+            // zone. Falling back to the highest index keeps older zones.json files (without ledCount) working.
+            if (set.LedCount > 0)
+                _ledCount = set.LedCount;
+            else if (_indexedByLed)
+                _ledCount = Math.Max(1, zones.Max(z => z.Led!.Value) + 1);
             _working = new Rgb[zones.Length];
             _published = new Rgb[zones.Length];
             _seq = 0;
@@ -92,6 +97,13 @@ public sealed class CapturePipeline : IDisposable
         }
 
         _sink.Release();
+    }
+
+    /// <summary>The zone set as configured, including the layout's LED count.</summary>
+    public ZoneSet GetZoneSet()
+    {
+        lock (_lock)
+            return _zoneSet;
     }
 
     public Zone[] GetZones()
@@ -352,6 +364,13 @@ public sealed class CapturePipeline : IDisposable
     }
 
     public ColorSettings GetColorSettings() => _color;
+
+    /// <summary>The last frame handed to the sink, for diagnostics: one entry per LED of the layout.</summary>
+    public Rgb[] GetLastLedFrame()
+    {
+        lock (_lock)
+            return _lastSent;
+    }
 
     /// <summary>Re-sends the last colours on the next tick, even if the screen produced no new frame.</summary>
     public void RequestRepaint() => _repaintRequested = true;

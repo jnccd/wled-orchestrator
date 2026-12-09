@@ -38,6 +38,9 @@ public static class WebUi
   button.primary:hover:not(:disabled) { background:var(--primary-hover); border-color:var(--primary-hover); }
   button:disabled { opacity:.5; cursor:not-allowed; }
   .row { display:flex; gap:12px; } .row > * { flex:1; }
+  /* A row whose second cell is a button rather than an input: bottom-align, so the button lines up with the box
+     beside it instead of with the label text above it. */
+  .row.end { align-items:flex-end; } .row.end button { margin-top:0; }
   .muted { color:var(--muted); font-size:.82rem; margin-top:6px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:.5rem; padding:10px 12px; margin-top:8px; }
   .card b { font-weight:700; }
@@ -80,6 +83,16 @@ public static class WebUi
       <select id="dir"><option value="cw">clockwise</option><option value="ccw">counter-clockwise</option></select></div>
   </div>
   <button id="gen">Generate ring</button>
+  <div class="muted" id="layoutNote">layout: not set</div>
+
+  <h2>Layout</h2>
+  <div class="row end">
+    <div><label>Layout LED count</label><input id="layoutLeds" type="number" min="1" max="2000" placeholder="inferred"></div>
+    <div><button id="applyLayout">Apply layout count</button></div>
+  </div>
+  <div class="muted">How many LEDs this zone layout was authored for - set it once, independently of the ring
+  generator. Zones with no LED index, and LEDs at or beyond this count, stay black. A strip longer than this
+  stretches the whole layout; a shorter one compresses it.</div>
 
   <h2>Output</h2>
   <div class="row">
@@ -145,6 +158,19 @@ let zones = [];          // { id, x, y, width, height, inset, led }
 let colors = [];
 let selected = -1;
 let effective = [];   // zones after black-bar remapping, drawn as outlines
+// How many LEDs the layout was authored for. Saved with the zones: without it the pattern length could only be
+// inferred from the highest zone index, which stretched colours onto LEDs the layout leaves dark.
+let layoutLedCount = 0;
+
+function updateLayoutNote() {
+  const used = zones.map(z => z.led).filter(v => v !== null && v !== undefined);
+  const range = used.length ? `LEDs ${Math.min(...used)}..${Math.max(...used)}` : 'no LED indices';
+  $('layoutNote').textContent = layoutLedCount > 0
+    ? `layout: ${layoutLedCount} LEDs - zones drive ${range}; the rest stay black`
+    : `layout: inferred (${range}) - set the layout LED count below to record it`;
+  if (document.activeElement !== $('layoutLeds'))
+    $('layoutLeds').value = layoutLedCount > 0 ? layoutLedCount : '';
+}
 let pending = null;      // { x, y, width, height }
 let dragging = null;
 
@@ -320,15 +346,26 @@ $('dropSelection').onclick = () => {
 };
 
 $('gen').onclick = () => {
-  zones = ring(+$('total').value, +$('band').value, $('corner').value, $('dir').value);
+  layoutLedCount = +$('total').value;
+  zones = ring(layoutLedCount, +$('band').value, $('corner').value, $('dir').value);
   selected = -1; pending = null;
+  updateLayoutNote();
   render();
+  apply();
+};
+
+$('applyLayout').onclick = () => {
+  const value = Math.max(1, Math.round(+$('layoutLeds').value || 0));
+  if (!value) { $('stat').textContent = 'layout LED count must be a positive number'; return; }
+  layoutLedCount = value;
+  updateLayoutNote();
   apply();
 };
 
 $('apply').onclick = () => {
   try {
     const parsed = JSON.parse($('json').value);
+    layoutLedCount = +(parsed.ledCount || 0);
     zones = (parsed.zones || []).map((z, i) => ({
       id: z.id || ('led-' + i),
       led: (z.led === undefined || z.led === null) ? null : +z.led,
@@ -343,7 +380,7 @@ async function apply() {
   try {
     const res = await fetch('/api/zones', {
       method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ source: 'editor', zones }),
+      body: JSON.stringify({ source: 'editor', ledCount: layoutLedCount, zones }),
     });
     $('stat').textContent = res.ok ? `applied ${zones.length} zones` : `apply failed: ${res.status}`;
   } catch (e) { $('stat').textContent = 'server unreachable'; }
@@ -476,8 +513,10 @@ async function tick() {
   try {
     const z = await fetch('/api/zones').then(r => r.json());
     zones = z.zones || [];
+    layoutLedCount = +(z.ledCount || 0);
   } catch { }
-  if (!zones.length) zones = ring(84, 0.06, 'tl', 'cw');
+  if (!zones.length) { layoutLedCount = 84; zones = ring(84, 0.06, 'tl', 'cw'); }
+  updateLayoutNote();
   async function loadOutputs() {
   // Mirror semantics, plus each device's own LED count as WLED reports it - the two numbers that explain what
   // the strip shows.

@@ -171,11 +171,24 @@ app.MapGet("/api/screen", () =>
 
 app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
 
-app.MapGet("/api/zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetZones() }));
+app.MapGet("/api/zones", () => Results.Json(pipeline.GetZoneSet()));
 
 // What the sampler actually uses (after black-bar remapping); the editor draws these as outlines.
 // Transient stop: silences the output without rewriting settings.json. PUT /api/sink is configuration and
 // persists, so using it to say "stop for now" left the capture server booting with no sink at all.
+// Diagnostic: the frame actually handed to the sink, one entry per layout LED. Makes "which LEDs are dark"
+// answerable without watching the strip.
+app.MapGet("/api/ledframe", () =>
+{
+    var frame = pipeline.GetLastLedFrame();
+    return Results.Json(new
+    {
+        ledCount = frame.Length,
+        // ints, not byte[]: a byte array serializes as base64, which makes the payload unreadable by eye.
+        colors = frame.Select(c => new[] { (int)c.R, (int)c.G, (int)c.B }).ToArray(),
+    });
+});
+
 app.MapPost("/api/stop", () =>
 {
     pipeline.SendBlackFrame();
@@ -190,7 +203,7 @@ app.MapPost("/api/repaint", () =>
     return Results.Accepted();
 });
 
-app.MapGet("/api/effective-zones", () => Results.Json(new ZoneSet { Zones = pipeline.GetEffectiveZones() }));
+app.MapGet("/api/effective-zones", () => Results.Json(new ZoneSet { LedCount = pipeline.GetZoneSet().LedCount, Zones = pipeline.GetEffectiveZones() }));
 
 // Output target and colour correction, both mutable at runtime so the orchestrator can steer this server.
 app.MapGet("/api/sink", () => Results.Json(settings.Sink));

@@ -38,6 +38,15 @@ public sealed class ZoneSet
     /// <summary>Free-text origin, e.g. "group:Nothingburger". Informational only.</summary>
     public string? Source { get; set; }
 
+    /// <summary>
+    /// How many LEDs this layout was authored for, i.e. the length of the strip the zone indices refer to.
+    ///
+    /// Without it the pattern length could only be inferred from the highest zone index, which silently stretches
+    /// the picture over the LEDs a layout leaves dark: zones for LEDs 2..81 of an 84 LED strip would otherwise be
+    /// resampled up to fill all 84 and LEDs 0, 1, 82, 83 would light up. 0 means "infer from the zones".
+    /// </summary>
+    public int LedCount { get; set; }
+
     public Zone[] Zones { get; set; } = [];
 }
 
