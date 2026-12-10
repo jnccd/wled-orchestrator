@@ -39,9 +39,10 @@ public class WledColorCorrection
         gammaExponentOverride is > 0 ? gammaExponentOverride.Value : GammaValue;
 
     /// <summary>
-    /// Lookup table replicating the gamma curve for the given segments effective exponent (same curve
-    /// as WLEDs colors.cpp calcGammaTable: round(pow(i/255, gamma) * 255)). Null when no client-side
-    /// correction is needed (effective exponent &lt;= 1.0, or the device corrects realtime itself).
+    /// Lookup table replicating the gamma curve WLED applies to its own output (wled00/colors.cpp,
+    /// <c>GammaCurve::decode</c>): a power curve with a short linear toe near black instead of a plain
+    /// <c>pow(x, gamma)</c>. Null when no client-side correction is needed (effective exponent &lt;= 1.0,
+    /// or the device corrects realtime itself).
     /// </summary>
     public byte[]? BuildGammaLut(double? gammaExponentOverride)
     {
@@ -50,9 +51,27 @@ public class WledColorCorrection
             return null;
 
         var lut = new byte[256];
-        for (int i = 1; i < 256; i++)
-            lut[i] = (byte)(Math.Pow(i / 255.0, effective) * 255.0 + 0.5);
+        for (int i = 0; i < 256; i++)
+            lut[i] = (byte)(DecodeWledGamma(i / 255.0, effective) * 255.0 + 0.5);
         return lut;
+    }
+
+    /// <summary>
+    /// WLEDs <c>GammaCurve::decode</c> (wled00/colors.cpp): linear toe up to the transition point, then
+    /// <c>pow((x + c) / c1, gamma)</c>. The black offset lifts the low and mid tones compared to a plain
+    /// power law, which is what makes WLED render its own effects the way it does.
+    /// </summary>
+    static double DecodeWledGamma(double x, double gamma)
+    {
+        const double srgbBlack = 0.0009; // lower black level means shorter toe (WLEDs constant)
+        double t = Math.Pow(srgbBlack, 1.0 / gamma);
+        double transition = t / (gamma - t * (gamma - 1.0));
+        double offset = transition * (gamma - 1.0);
+        double scale = 1.0 + offset;
+
+        return x <= transition
+            ? x * srgbBlack / transition
+            : Math.Pow((x + offset) / scale, gamma);
     }
 
     /// <summary>
