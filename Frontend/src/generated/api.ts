@@ -10,6 +10,9 @@ export interface paths {
   "/state/activated": {
     put: operations["PutStateActivated"];
   };
+  "/state/consolidate-dimming": {
+    put: operations["PutStateConsolidateDimming"];
+  };
   "/theme-types": {
     get: operations["GetThemeTypes"];
   };
@@ -50,6 +53,7 @@ export interface components {
   schemas: {
     DataStoreRoot: {
       activated?: boolean;
+      consolidateDimmingIntoBrightness?: boolean;
       groups?: components["schemas"]["LedSegmentGroup"][];
     };
     GroupSource: "Theme" | "Screen";
@@ -230,6 +234,16 @@ export interface operations {
     parameters: {
       query: {
         newActivated: boolean;
+      };
+    };
+    responses: {
+      200: unknown;
+    };
+  };
+  PutStateConsolidateDimming: {
+    parameters: {
+      query: {
+        newValue: boolean;
       };
     };
     responses: {

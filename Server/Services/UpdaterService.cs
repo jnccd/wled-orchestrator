@@ -22,19 +22,24 @@ public class UpdaterService(
     // only sent when the value actually changes (see lastSentBrightness).
     const int ledUpdateIntervalMillis = 50;
 
-    // Dimming is carried entirely by the color values. The alternative - lifting dim colors to full
-    // range and moving the level into the servers global WLED brightness - is mathematically the
-    // same picture (bri/255 * lut(liftedColor) == lut(color)), but it requires writing "bri" over
-    // WLEDs JSON API while streaming realtime. WLED cannot apply a global brightness change without
-    // briefly dropping out of realtime mode and rendering its own default segment colors (~one device
-    // refresh, ~20ms) before the next realtime frame lands. Worse, between the two updates the strip
-    // is showing *full range* colors that only the global brightness keeps dark, so any hiccup in the
-    // brightness write (rate limited / failed / late) flashes the full theme colors. Keeping the
-    // global brightness constant and letting the colors carry the dimming removes both flickers, at
-    // no visible cost since the two forms produce the same output.
-    static readonly bool ConsolidateDimmingIntoBrightness = false;
-    // Brightness value last sent to each server, used to avoid spamming identical HTTP requests every tick.
+    // Whether dimming is carried by the colors alone, or split into lifted colors plus a lower global
+    // WLED brightness (see DimmingSplitter) - that keeps dim hues from collapsing into the near-black
+    // end of the gamma table (a dim orange rendering as rgb(1,0,0) red). Toggled at runtime through
+    // DataStoreRoot.ConsolidateDimmingIntoBrightness.
+    //
+    // The catch is that the brightness write goes over HTTP while the colors stream over UDP: the
+    // device can be on the old or the new brightness for the whole request, and WLED briefly leaves
+    // realtime mode when it applies it. That is handled by never lifting the colors beyond the
+    // brightest brightness the device can currently be on (see SafeBrightness), so the strip can only
+    // ever be too dark for a moment - never brighter than the state asks for.
+    // Brightness value last written to each server, used to avoid spamming identical HTTP requests
+    // every tick and as the brightness the strip is known to be on.
     readonly Dictionary<string, int> lastSentBrightness = [];
+    // The value before the last write and when that write went out: WLED applies a brightness change a
+    // little after accepting it, so for a moment the strip can still be showing the old brightness.
+    readonly Dictionary<string, int> previousBrightness = [];
+    readonly Dictionary<string, DateTime> brightnessSentAt = [];
+    static readonly TimeSpan BrightnessSettleTime = TimeSpan.FromMilliseconds(100);
     // Servers the update loop currently keeps in WLED realtime mode; they must be explicitly
     // released (UDP "leave live mode" frame) once they are not driven anymore, because WLEDs
     // realtime timeout byte is now 255 (= live mode until told otherwise).
@@ -132,17 +137,33 @@ public class UpdaterService(
                     continue;
                 }
 
-                bool consolidateDimming = ConsolidateDimmingIntoBrightness && themedSegments.Count == 1;
+                // Only one segment can be dimmed through the global brightness, and only when nothing
+                // else on that device (the capture server) needs its own brightness: the value is
+                // shared by everything the WLED renders. The split also assumes the orchestrator
+                // pre-applies the gamma curve (the device then only scales by its brightness), so a
+                // device that gamma corrects realtime data itself stays on the plain color path.
+                var colorCorrection = communicatorService.ColorCorrections.GetValueOrDefault(serverAddress)
+                    ?? WledColorCorrection.DefaultFallback;
+                bool consolidateDimming = dataStore.Data.ConsolidateDimmingIntoBrightness
+                    && themedSegments.Count == 1
+                    && captureCount == 0
+                    && !colorCorrection.DeviceAppliesGammaItself;
                 if (consolidateDimming)
                 {
                     var (segment, newLedState) = themedSegments[0];
-                    var (colors, brightness) = ConsolidateIntoBrightness(
-                        [.. newLedState.Colors.Select(x => x.HsvToRgb())],
-                        newLedState.Brightness,
-                        communicatorService.GetEffectiveGammaExponent(segment));
+                    var gamma = communicatorService.GetEffectiveGammaExponent(segment);
+                    var rgbColors = newLedState.Colors.Select(x => x.HsvToRgb()).ToArray();
+                    var exactBrightness = DimmingSplitter.ExactBrightness(rgbColors, newLedState.Brightness, gamma);
 
-                    if (brightness <= 0)
+                    if (exactBrightness <= 0)
                     {
+                        // The state is too dim for any 8 bit brightness to show: switch the server off.
+                        // Put the *reference* colors (dimmed at full brightness) on the strip first, so
+                        // a held back brightness write (cooldown, failed request) cannot leave the
+                        // lifted full range colors of the previous state showing at the old brightness.
+                        communicatorService.SetLedColorsOnWledSegment(
+                            DimmingSplitter.LiftFor(rgbColors, newLedState.Brightness, 255, gamma), segment);
+
                         // Keep the server in live mode at brightness 0 instead of releasing realtime.
                         // Leaving live mode (CancelRealtime) makes WLED flash its own non-live content
                         // (black, or the devices configured effect/color) for a tick before the next
@@ -154,11 +175,37 @@ public class UpdaterService(
                         continue;
                     }
 
-                    // The lifted colors are level-free (always up to full range), so the brightness
-                    // must reach the device first: otherwise a dimming transition would show the new
-                    // colors at the stale high brightness for one frame (bright flash, then black).
-                    SetBrightnessIfChanged(serverAddress, brightness);
-                    communicatorService.SetLedColorsOnWledSegment(colors, segment);
+                    // Keep the global brightness where it is while the picture is close to it and let
+                    // the colors carry the difference: every write makes WLED leave realtime for a
+                    // moment, so the brightness follows a fade in steps instead of every frame.
+                    var currentBrightness = lastSentBrightness.TryGetValue(serverAddress, out var lastBrightness)
+                        ? lastBrightness
+                        : 255;
+                    var targetBrightness = DimmingSplitter.StepBrightness(currentBrightness, exactBrightness);
+                    var safeBrightness = SafeBrightness(serverAddress, targetBrightness);
+                    var safeColors = DimmingSplitter.LiftFor(rgbColors, newLedState.Brightness, safeBrightness, gamma);
+
+                    if (targetBrightness == currentBrightness)
+                    {
+                        // No write this tick: the safe brightness is what the device is on (or the one
+                        // it may still be leaving), so these colors are exact or only slightly dim.
+                        communicatorService.SetLedColorsOnWledSegment(safeColors, segment);
+                    }
+                    else
+                    {
+                        // Send a frame that is safe for *either* brightness before moving it: while the
+                        // request runs the strip can already be on the new brightness, and a frame
+                        // lifted for the brighter of the two is never brighter than the state asks for.
+                        communicatorService.SetLedColorsOnWledSegment(safeColors, segment);
+
+                        // Blocking: returns after WLED accepted the change. The repaint that follows
+                        // covers the realtime drop the write causes; the fully lifted colors only go
+                        // out once the settle time passed (SafeBrightness), so a device that applies
+                        // the change a moment later cannot show them at the old, higher brightness.
+                        SetBrightnessIfChanged(serverAddress, targetBrightness);
+                        communicatorService.SetLedColorsOnWledSegment(safeColors, segment);
+                    }
+
                     drivenServers.Add(serverAddress);
                 }
                 else
@@ -174,6 +221,19 @@ public class UpdaterService(
                         drivenServers.Add(serverAddress);
                         continue;
                     }
+
+                    // Raising the global brightness while the strip still shows the *lifted* colors of a
+                    // consolidation run would flash them at full range (switching the split off does
+                    // exactly that, since it puts the brightness back to the state value). Put the
+                    // plain reference colors on the strip first: they are safe at any brightness, and
+                    // the brightness then only ever goes up to where they are the intended picture.
+                    var currentBrightness = lastSentBrightness.TryGetValue(serverAddress, out var lastBrightness)
+                        ? lastBrightness
+                        : -1;
+                    var raisingBrightness = currentBrightness < 0 || avgBrightness > currentBrightness;
+                    if (raisingBrightness)
+                        foreach (var (segment, newLedState) in themedSegments)
+                            communicatorService.SetLedColorsOnWledSegment([.. newLedState.Colors.Select(x => x.HsvToRgb())], segment);
 
                     // Brightness first, then the colors: a global brightness write can knock WLED out
                     // of live mode for a moment, and the invalidation it triggers must be followed by
@@ -194,42 +254,22 @@ public class UpdaterService(
         }
     }
 
-    // Lifts dim colors up to the full 8-bit range and moves the removed level into the (global)
-    // WLED brightness. The themes HSV values stay the ground truth - only their *level* is split
-    // off, so dim scenes keep hue/channel resolution instead of being crushed into the coarse
-    // near-black region of the gamma table.
-    //
-    // The brightness is gamma-matched to keep the total light output identical: lifting the colors
-    // by 1/level multiplies each channel by level^-gamma in the gamma domain, so the brightness is
-    // reduced by level^gamma (with level = maxChannel/255) to compensate.
-    static (ColorRgb[] Colors, int Brightness) ConsolidateIntoBrightness(
-        ColorRgb[] colors, int brightness, double gammaExponent)
+    // The brightest brightness the device can be on right now, i.e. the value the colors have to be
+    // lifted for to stay safe: the last brightness we wrote, plus - for a moment after a write - the
+    // one before it (WLED applies a change a little after accepting it) and the value we are asking
+    // for next. Never written to means "unknown", which is assumed full brightness.
+    int SafeBrightness(string serverAddress, int targetBrightness)
     {
-        if (colors.Length == 0 || brightness <= 0)
-            return (colors, brightness);
+        if (!lastSentBrightness.TryGetValue(serverAddress, out var lastSent))
+            return 255;
 
-        int maxChannel = 0;
-        foreach (var color in colors)
-            maxChannel = Math.Max(maxChannel, Math.Max(color.R, Math.Max(color.G, color.B)));
+        var safe = Math.Max(targetBrightness, lastSent);
+        if (previousBrightness.TryGetValue(serverAddress, out var previous)
+            && brightnessSentAt.TryGetValue(serverAddress, out var sentAt)
+            && DateTime.Now - sentAt < BrightnessSettleTime)
+            safe = Math.Max(safe, previous);
 
-        if (maxChannel <= 1 || maxChannel >= 255)
-            return (colors, brightness); // all black or already full range: nothing to consolidate
-
-        double scale = 255.0 / maxChannel;
-        var lifted = new ColorRgb[colors.Length];
-        for (int i = 0; i < colors.Length; i++)
-            lifted[i] = new ColorRgb(
-                (byte)Math.Min(255, (int)Math.Round(colors[i].R * scale)),
-                (byte)Math.Min(255, (int)Math.Round(colors[i].G * scale)),
-                (byte)Math.Min(255, (int)Math.Round(colors[i].B * scale)));
-
-        if (gammaExponent <= 0.1)
-            return (lifted, brightness); // no color curve in play: keep the plain level
-
-        double level = maxChannel / 255.0;
-        double dimmed = brightness * Math.Pow(level, gammaExponent);
-        int dimmedBrightness = dimmed <= 0.5 ? 0 : Math.Clamp((int)Math.Round(dimmed), 1, 255);
-        return (lifted, dimmedBrightness);
+        return Math.Clamp(safe, 1, 255);
     }
 
     bool SetBrightnessIfChanged(string serverAddress, int brightness)
@@ -241,7 +281,11 @@ public class UpdaterService(
         // is rate-limited (100ms cooldown); recording the intended value anyway desyncs the device
         // brightness from what we believe is on the strip, which shows up as a flicker during fades.
         if (!communicatorService.SetBrightnessOnWledServer(brightness, serverAddress)) return false;
+
+        // Remember what the device is leaving: it can still be on that value for a moment.
+        previousBrightness[serverAddress] = lastSentBrightness.TryGetValue(serverAddress, out var before) ? before : 255;
         lastSentBrightness[serverAddress] = brightness;
+        brightnessSentAt[serverAddress] = DateTime.Now;
 
         // Writing the global brightness through WLEDs JSON API makes the device briefly render its own
         // (default) content, so force this servers color frames to be re-sent by the call that follows
