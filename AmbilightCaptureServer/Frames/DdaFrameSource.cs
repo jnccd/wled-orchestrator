@@ -21,7 +21,7 @@ namespace AmbilightCaptureServer.Frames;
 /// Built on Vortice.Windows; the hand-rolled vtable version of this file was replaced because Map on the
 /// immediate context was rejected on some driver stacks.
 /// </summary>
-public sealed unsafe class DdaFrameSource : IFrameSource
+public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSource
 {
     const int TileSize = 64;
 
@@ -44,6 +44,15 @@ public sealed unsafe class DdaFrameSource : IFrameSource
     int _mappedPitch;
     uint _sourceFormat;
     int _consecutiveFailures;
+
+    /// <summary>Set when the duplication reported a fatal error and has to be rebuilt before the next acquire.</summary>
+    volatile bool _needsRecover;
+
+    /// <summary>DXGI errors that mean "this duplication is finished", as opposed to "no new frame right now".</summary>
+    const int AccessLost = unchecked((int)0x887A002A);
+    const int DeviceRemoved = unchecked((int)0x887A0005);
+    const int DeviceReset = unchecked((int)0x887A0007);
+    const int InvalidCall = unchecked((int)0x887A0001);
 
     // Preview: encoded on the capture thread, from the same surface the zones come from.
     volatile bool _previewRequested;
@@ -207,6 +216,19 @@ public sealed unsafe class DdaFrameSource : IFrameSource
     {
         LastError = null;
 
+        // A previous frame reported that the duplication is gone (mode change, HDR toggle, display sleep, driver
+        // reset). Re-acquire here rather than making the caller restart the process.
+        if (_needsRecover)
+        {
+            if (!Recover(out string? note))
+            {
+                LastError = note;
+                return false;
+            }
+
+            Console.Error.WriteLine($"[recover] {note}");
+        }
+
         Result acquired = default;
         OutduplFrameInfo info = default;
         IDXGIResource? resource = null;
@@ -217,6 +239,9 @@ public sealed unsafe class DdaFrameSource : IFrameSource
         catch (SharpGenException e)
         {
             LastError = e.Message;
+            if (IsFatal(e.HResult))
+                _needsRecover = true;
+
             if (++_consecutiveFailures > 300)
                 throw new InvalidOperationException($"AcquireNextFrame keeps failing: {e.Message}");
             return false;
@@ -226,6 +251,11 @@ public sealed unsafe class DdaFrameSource : IFrameSource
         {
             _consecutiveFailures++;
             LastError = acquired.ToString();
+
+            // ACCESS_LOST is the normal end of a duplication, not an error worth waiting out.
+            if (IsFatal(acquired.Code))
+                _needsRecover = true;
+
             return false;
         }
 
@@ -376,13 +406,85 @@ public sealed unsafe class DdaFrameSource : IFrameSource
     public void Dispose()
     {
         try { EndFrameCore(); } catch { /* shutting down */ }
-        _staging?.Dispose();
-        _duplication?.Dispose();
-        _output1?.Dispose();
-        _output?.Dispose();
-        _adapter?.Dispose();
-        _factory?.Dispose();
+        ReleaseCaptureObjects();
         _context?.Dispose();
         _device?.Dispose();
+    }
+
+    /// <summary>How many times <see cref="Recover"/> has rebuilt the capture objects.</summary>
+    public int Recoveries { get; private set; }
+
+    private static bool IsFatal(int code) =>
+        code is AccessLost or DeviceRemoved or DeviceReset or InvalidCall;
+
+    /// <summary>
+    /// Rebuilds what the fatal DXGI errors destroyed.
+    ///
+    /// Two levels, cheapest first: re-acquiring the duplication covers the common cases (display mode change, HDR
+    /// toggle, fullscreen transition, display sleep) because the device and output are still valid; rebuilding the
+    /// device covers a driver reset or adapter change. Both are milliseconds, against a frozen strip and a manual
+    /// restart otherwise.
+    /// </summary>
+    public bool Recover(out string? note)
+    {
+        _needsRecover = false;
+        _consecutiveFailures = 0;
+
+        try { EndFrameCore(); } catch { /* the frame is gone anyway */ }
+        ReleaseCaptureObjects();
+
+        try
+        {
+            _duplication = TryDuplicateFloat() ?? _output1!.DuplicateOutput(_device!);
+            Recoveries++;
+            note = "duplication re-acquired";
+            return true;
+        }
+        catch (Exception first)
+        {
+            try
+            {
+                _context?.Dispose();
+                _context = null;
+                _device?.Dispose();
+                _device = null;
+                _output1?.Dispose();
+                _output1 = null;
+                _output?.Dispose();
+                _output = null;
+                _adapter?.Dispose();
+                _adapter = null;
+                _factory?.Dispose();
+                _factory = null;
+
+                Open();
+                Recoveries++;
+                note = $"capture rebuilt after: {first.Message}";
+                return true;
+            }
+            catch (Exception second)
+            {
+                _needsRecover = true;
+                note = $"recovery failed: {second.Message} (first: {first.Message})";
+                return false;
+            }
+        }
+    }
+
+    /// <summary>Duplication and the staging textures; everything that depends on the current desktop mode.</summary>
+    void ReleaseCaptureObjects()
+    {
+        _fullStaging?.Dispose();
+        _fullStaging = null;
+        _fullStagingW = _fullStagingH = 0;
+        _fullStagingFormat = 0;
+
+        _staging?.Dispose();
+        _staging = null;
+        _stagingW = _stagingH = 0;
+        _sourceFormat = 0;
+
+        _duplication?.Dispose();
+        _duplication = null;
     }
 }

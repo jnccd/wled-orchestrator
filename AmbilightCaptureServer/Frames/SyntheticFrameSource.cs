@@ -34,6 +34,8 @@ public sealed unsafe class SyntheticFrameSource : IFrameSource
 
     public bool IsDisplayReferred => true;
 
+    public string? LastError => null;
+
     public TransferFunction Transfer => TransferFunction.Srgb;
 
     public int Width => _width;

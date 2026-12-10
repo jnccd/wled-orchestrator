@@ -86,4 +86,24 @@ public interface IFrameSource : IDisposable
     /// and looks washed out against a float surface).
     /// </summary>
     bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp);
+
+    /// <summary>Set when the last <see cref="TryBeginFrame"/> failed for a reason other than "no new frame".</summary>
+    string? LastError { get; }
+}
+
+/// <summary>
+/// A backend that can rebuild its capture objects in place.
+///
+/// Desktop Duplication dies on things that are entirely normal on a desktop: a display mode change, an HDR toggle,
+/// a driver reset, a fullscreen transition, the display sleeping. Every call then returns
+/// DXGI_ERROR_ACCESS_LOST and the strip freezes until the process is restarted. Re-acquiring the duplication costs
+/// a few milliseconds, so a backend that can do it should be asked to, rather than dying.
+/// </summary>
+public interface IRecoverableFrameSource
+{
+    /// <summary>Rebuilds the capture objects. Returns true when frames are expected again.</summary>
+    bool Recover(out string? note);
+
+    /// <summary>How many times recovery has run, for the health endpoint.</summary>
+    int Recoveries { get; }
 }

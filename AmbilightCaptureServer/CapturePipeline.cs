@@ -47,6 +47,13 @@ public sealed class CapturePipeline : IDisposable
 
     int _ledCount;
     volatile ColorSettings _color = new();
+
+    // Watchdog state: consecutive frames that reported a real error, and when recovery last ran.
+    int _captureErrorStreak;
+    double _lastRecoveryMs = double.NegativeInfinity;
+
+    // The display's Night Light tint, applied to the zone colours right before they are published.
+    readonly NightLight.NightLightFilter _nightLight = new();
     volatile bool _repaintRequested;
     Rgb[] _lastSent = [];
 
@@ -202,6 +209,12 @@ public sealed class CapturePipeline : IDisposable
                             working[i] = ColorCorrector.Apply(_averager.AverageTile(_source.GetZoneFrame(i), _stats), color);
                         _source.EndFrame();
 
+                        // Last step before the frame is published: the display's Night Light tint. It goes after the
+                        // HSV correction so the manual colour knobs keep working on the untinted picture, and it is
+                        // a few table lookups per zone (identity while Night Light is off).
+                        _nightLight.RefreshIfDue();
+                        _nightLight.Apply(working);
+
                         // Use this frame's statistics for the *next* frame's encoding decision.
                         _averager.UpdateEncoding(_stats);
 
@@ -257,6 +270,30 @@ public sealed class CapturePipeline : IDisposable
                     _note = e.Message;
                     Thread.Sleep(250);
                 }
+            }
+
+            // Watchdog: a backend that keeps *reporting an error* (as opposed to "no new frame", which a static
+            // desktop produces legitimately) is rebuilt instead of staying frozen until someone restarts the
+            // process. Desktop Duplication ends on a mode change, an HDR toggle, display sleep or a driver reset,
+            // and every call then fails the same way - which is indistinguishable from "nothing is happening"
+            // unless the error itself is watched.
+            if (_source.LastError is { Length: > 0 })
+            {
+                if (++_captureErrorStreak >= 45
+                    && clock.Elapsed.TotalMilliseconds - _lastRecoveryMs > 10_000)
+                {
+                    _lastRecoveryMs = clock.Elapsed.TotalMilliseconds;
+                    _captureErrorStreak = 0;
+
+                    if (_source is IRecoverableFrameSource recoverable)
+                        Console.Error.WriteLine(recoverable.Recover(out string? note)
+                            ? $"[recover] {note}"
+                            : $"[recover] could not recover: {note}");
+                }
+            }
+            else
+            {
+                _captureErrorStreak = 0;
             }
 
             double now = clock.Elapsed.TotalMilliseconds;
@@ -319,6 +356,8 @@ public sealed class CapturePipeline : IDisposable
             _frameErrors,
             Math.Round(ageMs, 1),
             Math.Round(_lastFrameMs, 2),
+            (_source as IRecoverableFrameSource)?.Recoveries ?? 0,
+            _source.LastError,
             _note ?? (_skippedNoContent > 0 ? $"dropped {_skippedNoContent} pointer-only frames" : null));
     }
 
@@ -374,6 +413,13 @@ public sealed class CapturePipeline : IDisposable
 
     /// <summary>Re-sends the last colours on the next tick, even if the screen produced no new frame.</summary>
     public void RequestRepaint() => _repaintRequested = true;
+
+    /// <summary>Night Light awareness: "auto" follows Windows, "off" ignores it, "on" forces a temperature.</summary>
+    public void SetNightLight(NightLightSettings settings) => _nightLight.Configure(settings);
+
+    public NightLight.NightLightState GetNightLight() => _nightLight.State;
+
+    public (double Red, double Green, double Blue) GetNightLightGains() => _nightLight.Gains;
 
     public void SetBlackBars(BlackBarSettings settings)
     {

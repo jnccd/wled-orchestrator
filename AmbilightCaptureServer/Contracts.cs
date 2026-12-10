@@ -69,6 +69,8 @@ public sealed record Health(
     long FrameErrors,
     double LastFrameAgeMs,
     double LastFrameMs,
+    int Recoveries,
+    string? CaptureError,
     string? Note);
 
 public sealed record ColorsJson(long Seq, double AtMs, string Encoding, Rgb[] Colors);
