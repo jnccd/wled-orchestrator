@@ -162,6 +162,43 @@ shorter one), so the whole layout stretches into whatever the output drives.
 The editor records `ledCount` when you generate a ring (the ring panel's **LEDs** field). Older `zones.json` files
 without it keep the old inference until the layout is regenerated or the field is added by hand.
 
+## Night light
+
+Windows tints the display *after* the compositor, so a capture never contains it: screenshots are "correct",
+an ambilight is not, because the strip is a physical light source and the screen in front of you is warm.
+
+The server reads the current state from Windows (CloudStore, Bond CompactBinary blobs: the settings hold the
+colour temperature 1200–6500 K, the state holds whether it is on) and applies the same white-point adaptation to
+the zone colours. There is no separate strength in Windows — the Settings app's strength slider *is* the
+temperature, linear from 6500 K (0 %) to 1200 K (100 %).
+
+```powershell
+# follow Windows (default)
+AmbilightCaptureServer.exe
+
+# force a temperature regardless of Windows, e.g. to see the effect at any time of day
+AmbilightCaptureServer.exe --night-light on --night-light-kelvin 2525
+
+# ignore it entirely
+AmbilightCaptureServer.exe --night-light off
+```
+
+`--night-light-strength 0..100` blends the tint toward identity: 100 is the full adaptation to the display's
+white point (what the screen physically does), lower it if the strip looks warmer than the screen to your eye.
+
+The editor has a  matching panel, and `GET /api/nightlight` reports what Windows says plus the gains in use:
+
+```json
+{ "available": true, "on": false, "kelvin": 2525, "detail": "schedule on, 22:00-07:00, 2525 K",
+  "mode": "auto", "strength": 100, "gains": { "red": 1, "green": 1, "blue": 1 } }
+```
+
+The state is re-read every 5 s, which is how a schedule turning on at 22:00 takes effect without a restart.
+Cost is a 3x256 lookup table rebuilt only when the state changes, so three lookups per zone while it is on.
+
+Limits: only Windows has a reader for this. macOS Night Shift and Linux (redshift/gammastep) are not implemented;
+on those platforms `--night-light auto` reports "unavailable" and does nothing. The tint is applied to the LED
+colours only, not to the editor preview, which keeps showing the untinted screen.
 ## Zone table
 
 ```json
@@ -177,6 +214,25 @@ without it keep the old inference until the layout is regenerated or the field i
 Coordinates are normalised to the captured surface. `inset` (0..1) shrinks a zone before sampling, to keep the
 bezel, the cursor and letterbox edges out of the average. `zones.example.json` is an 84 LED perimeter ring.
 
+## Self-healing capture
+
+Desktop Duplication ends on events that are normal on a desktop: a display mode change, an HDR toggle, a
+fullscreen transition, the display sleeping, a driver reset. Every call then returns `DXGI_ERROR_ACCESS_LOST` and
+a capture loop that ignores it simply freezes - which looks exactly like "the LEDs stopped updating and only a
+restart helps".
+
+The DDA backend now treats those HRESULTs (`ACCESS_LOST`, `DEVICE_REMOVED`, `DEVICE_RESET`, `INVALID_CALL`) as
+"rebuild me", and the pipeline watches for it: 45 consecutive frames that reported an *error* (as opposed to
+"no new frame", which a static desktop produces legitimately) trigger a recovery, at most every 10 s. Recovery is
+two-level and cheap - re-acquire the duplication first (device and output are usually fine), only then rebuild the
+device and output. Each one logs a `[recover] ...` line to stderr, which the tray app's log window shows.
+
+`GET /api/health` reports `recoveries` and `captureError` so a freeze leaves a trace. For a frozen strip the same
+path is available by hand, without restarting the process:
+
+```powershell
+curl -X POST http://127.0.0.1:7800/api/source/recover
+```
 ## Known limitations
 
 - **DDA needs the duplicator.** Hyperion or OBS display capture can hold it first; run them with a non-duplication

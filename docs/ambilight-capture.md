@@ -525,6 +525,46 @@ One deployment asymmetry worth remembering: on NixOS the orchestrator *can* supe
 `systemd --user` unit, while on Windows it must not spawn it (the interactive-session rule, §7) and can only
 connect to it.
 
+## 6.7 Night light: the tint the capture never sees
+
+Windows Night Light is applied **after** the compositor, in the composition/scanout path. Both DXGI Desktop
+Duplication and GDI therefore return the *untinted* desktop: a screenshot is "correct" without it, but an
+ambilight is not, because a person looking at the screen sees the warm version. The strip is a physical light
+source that gets no such filter, so the tint has to be re-applied to the zone colours — the opposite of what a
+screenshot tool wants.
+
+Where the state lives (all `HKCU`, `REG_BINARY` value `Data`, Bond CompactBinary v1 payloads):
+
+| key | inner fields |
+|---|---|
+| `...\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.settings\windows.data.bluelightreduction.settings` | 0 enabled, 10 onSunSchedule, 20/30 set-hours start/end, **40 colour temperature** (int16 zigzag varint, 1200–6500 K), 50/60 sunset/sunrise, 70 previewing |
+| `...\default$windows.data.bluelightreduction.bluelightreductionstate\...` | 0 present ⇒ on now, 10 transition cause, 20 FILETIME of the last change |
+
+There is **no separate strength**: the Settings app's strength slider is the colour temperature, linear from
+6500 K (0 %) to 1200 K (100 %). Measured on the development machine: 2525 K with the slider at ~75 %, set-hours
+22:00–07:00 — (6500−2525)/5300 = 75 %, which confirms the mapping.
+
+The payload is carried as a Bond `list<int8>`, so it can be located without modelling the whole CloudStore
+envelope (list header, element type 0x0E, varint count). Field headers: bit 0x40 set means "field id in the next
+byte, type in the low six bits", otherwise type in the low five and field id in the top three.
+
+The tint itself is a white-point adaptation: blackbody chromaticity for the temperature (Planckian locus
+approximation) → XYZ with Y = 1 → linear sRGB gains, normalised so the strongest channel is 1 (hue preserved, no
+clipping, a warm tint costs a little brightness — which is what the display does too). Applied per zone as
+sRGB-decode → multiply → sRGB-encode, precomputed into a 3×256 lookup table that is rebuilt only when the state
+changes, so the cost is three lookups per zone: ~5 µs/frame at 80 zones, i.e. the same order as the HSV
+correction and irrelevant next to a frame copy.
+
+At 2525 K the gains are (1, 0.38, 0.07): blue is almost gone, which is exactly the point of the feature. That is
+the *physical* white point, and it looks stronger than people expect, so `strength` (0–100) blends the gains
+toward identity in linear light for eyeballing the strip against the screen.
+
+References: the field layout is from [win-nightlight-cli's format
+notes](https://github.com/kvnxiao/win-nightlight-cli/blob/main/docs/nightlight-registry-format.md) (itself derived
+from [zomfg/NightLightLibrary](https://github.com/zomfg/NightLightLibrary) and
+[Enyium/sem-reg-rs](https://github.com/Enyium/sem-reg-rs)), cross-checked byte for byte against the live registry
+on the development machine.
+
 ## 7. Capture backends
 
 | | Windows 10/11 | Wayland |

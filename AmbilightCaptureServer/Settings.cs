@@ -66,11 +66,31 @@ public sealed class ColorSettings
     public double HdrWhiteNits { get; set; } = 160;
 }
 
+/// <summary>
+/// Windows Night Light awareness: the display tint is applied after the compositor, so captures never contain it
+/// and the strip only matches what a person sees once the same tint is applied to the zone colours.
+/// </summary>
+public sealed class NightLightSettings
+{
+    /// <summary>"auto" follows Windows, "off" ignores it, "on" forces <see cref="Kelvin"/>.</summary>
+    public string Mode { get; set; } = "auto";
+
+    /// <summary>Colour temperature used by mode "on". 6500 K means no tint at all.</summary>
+    public int Kelvin { get; set; } = 3400;
+
+    /// <summary>
+    /// How much of the tint to apply, 0..100. 100 is the full adaptation to the display white point (what the
+    /// screen physically does); lower it if the strip looks warmer than the screen to your eye.
+    /// </summary>
+    public int Strength { get; set; } = 100;
+}
+
 public sealed class AppSettings
 {
     public SinkSettings Sink { get; set; } = new();
     public ColorSettings Color { get; set; } = new();
     public BlackBarSettings BlackBars { get; set; } = new();
+    public NightLightSettings NightLight { get; set; } = new();
 }
 
 /// <summary>Persists <c>settings.json</c> next to the executable, written atomically.</summary>

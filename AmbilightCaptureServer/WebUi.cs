@@ -27,7 +27,8 @@ public static class WebUi
   h1 { font-size:1.6rem; margin:0 0 18px; font-weight:700; letter-spacing:-.01em; }
   h2 { font-size:1.05rem; margin:26px 0 10px; font-weight:700; color:var(--text); }
   label { display:block; margin:10px 0 4px; color:var(--muted); font-size:.82rem; font-weight:600;
-          text-transform:uppercase; letter-spacing:.06em; }
+          text-transform:uppercase; letter-spacing:.06em; white-space:nowrap; overflow:hidden;
+          text-overflow:ellipsis; }
   input, select, textarea, button { font:inherit; background:#2d3748; color:var(--text); border:1px solid var(--line);
           border-radius:.5rem; padding:8px 12px; width:100%; }
   input:focus, select:focus, textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
@@ -126,6 +127,25 @@ public static class WebUi
   <button id="applyColor" class="primary">Apply colour</button>
   <div class="muted">HDR white is the exposure knob for an HDR desktop: scRGB encodes 1.0 as 80 nits, so this is
   how bright SDR white is on your panel. Raise it if the picture is overexposed.</div>
+
+  <h2>Night light</h2>
+  <div class="row">
+    <div><label>Mode</label>
+      <select id="nlMode">
+        <option value="auto">auto (follow Windows)</option>
+        <option value="off">off</option>
+        <option value="on">on (forced temperature)</option>
+      </select></div>
+    <div><label>Forced temp (K)</label><input id="nlKelvin" type="number" min="1200" max="6500" step="50" value="3400"></div>
+  </div>
+  <div class="row end">
+    <div><label>Strength %</label><input id="nlStrength" type="number" min="0" max="100" step="5" value="100"></div>
+    <div><button id="applyNightLight" class="primary">Apply night light</button></div>
+  </div>
+  <div class="muted" id="nlNote">night light: unknown</div>
+  <div class="muted">Windows tints the display after the compositor, so captures never contain it. The same tint is
+  applied to the zone colours here, otherwise the strip shows a cooler picture than the screen. Strength 100 is the
+  full adaptation to the display's white point; lower it if the strip looks warmer than the screen to your eye.</div>
 
   <h2>Black bars</h2>
   <div class="row">
@@ -410,6 +430,33 @@ function ring(total, band, corner, dir) {
     x: +z.x.toFixed(5), y: +z.y.toFixed(5), width: +z.w.toFixed(5), height: +z.h.toFixed(5), inset: 0 }));
 }
 
+async function loadNightLight() {
+  try {
+    const n = await fetch('/api/nightlight').then(r => r.json());
+    $('nlMode').value = n.mode || 'auto';
+    $('nlKelvin').value = n.configuredKelvin ?? 3400;
+    $('nlStrength').value = n.strength ?? 100;
+    const now = n.on ? `on, ${n.effectiveKelvin} K` : 'off';
+    const gains = `gains r ${n.gains.red} / g ${n.gains.green} / b ${n.gains.blue}`;
+    $('nlNote').textContent = n.available
+      ? `Windows: ${now} - ${n.detail} (${gains})`
+      : `Windows state unavailable: ${n.detail}`;
+  } catch { $('nlNote').textContent = 'night light: server unreachable'; }
+}
+
+$('applyNightLight').onclick = async () => {
+  const body = {
+    mode: $('nlMode').value,
+    kelvin: +$('nlKelvin').value,
+    strength: +$('nlStrength').value,
+  };
+  try {
+    const r = await fetch('/api/nightlight', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    $('stat').textContent = r.ok ? `night light ${body.mode} ${body.kelvin} K ${body.strength} %` : `night light failed: ${r.status}`;
+    loadNightLight();
+  } catch { $('stat').textContent = 'server unreachable'; }
+};
+
 async function loadSettings() {
   try {
     const s = await fetch('/api/sink').then(r => r.json());
@@ -537,6 +584,7 @@ async function tick() {
 
 loadSettings();
 loadOutputs();
+loadNightLight();
   loadBars();
   refreshBg();
   window.addEventListener('resize', fitOverlay);

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using AmbilightCaptureServer;
 using AmbilightCaptureServer.Frames;
+using AmbilightCaptureServer.NightLight;
 using AmbilightCaptureServer.Output;
 using AmbilightCaptureServer.Zones;
 
@@ -98,6 +99,16 @@ IColorSink sink = CreateSink(settings.Sink);
 using var pipeline = new CapturePipeline(source, averager, sink, options.Fps, Math.Max(1, settings.Sink.TotalLeds));
 pipeline.SetColorSettings(settings.Color);
 averager.HdrWhiteNits = options.HdrWhiteNits ?? settings.Color.HdrWhiteNits;
+
+// Night Light: CLI overrides the persisted mode, which itself defaults to "auto" (follow Windows).
+if (options.NightLight is { Length: > 0 } nightLightMode)
+    settings.NightLight.Mode = nightLightMode;
+if (options.NightLightKelvin is { } nightLightKelvin)
+    settings.NightLight.Kelvin = Math.Clamp(nightLightKelvin, WindowsNightLight.MinKelvin, WindowsNightLight.MaxKelvin);
+if (options.NightLightStrength is { } nightLightStrength)
+    settings.NightLight.Strength = Math.Clamp(nightLightStrength, 0, 100);
+
+pipeline.SetNightLight(settings.NightLight);
 pipeline.SetBlackBars(settings.BlackBars);
 
 var zones = ResolveZones(options, jsonOptions);
@@ -170,6 +181,17 @@ app.MapGet("/api/screen", () =>
 });
 
 app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
+
+// Manual capture reset: the same path the watchdog takes, for a frozen strip that recovers on a restart today.
+app.MapPost("/api/source/recover", () =>
+{
+    if (source is not IRecoverableFrameSource recoverable)
+        return Results.BadRequest($"{source.Name} has nothing to recover");
+
+    bool ok = recoverable.Recover(out string? note);
+    Console.Error.WriteLine(ok ? $"[recover] manual: {note}" : $"[recover] manual failed: {note}");
+    return Results.Json(new { recovered = ok, note, recoveries = recoverable.Recoveries });
+});
 
 app.MapGet("/api/zones", () => Results.Json(pipeline.GetZoneSet()));
 
@@ -258,6 +280,46 @@ app.MapPut("/api/sink", (SinkSettings next) =>
 
 app.MapGet("/api/color", () => Results.Json(settings.Color));
 
+// Night Light: what the display is doing, what the strip is therefore doing, and the mode that decides it.
+app.MapGet("/api/nightlight", () =>
+{
+    var state = pipeline.GetNightLight();
+    var gains = pipeline.GetNightLightGains();
+    return Results.Json(new
+    {
+        available = state.Available,
+        on = state.On,
+        kelvin = state.Kelvin,
+        effectiveKelvin = state.EffectiveKelvin,
+        previewing = state.Previewing,
+        source = state.Source,
+        detail = state.Detail,
+        mode = settings.NightLight.Mode,
+        configuredKelvin = settings.NightLight.Kelvin,
+        strength = settings.NightLight.Strength,
+        gains = new
+        {
+            red = Math.Round(gains.Red, 4),
+            green = Math.Round(gains.Green, 4),
+            blue = Math.Round(gains.Blue, 4),
+        },
+    });
+});
+
+app.MapPut("/api/nightlight", (NightLightSettings next) =>
+{
+    next.Mode = (next.Mode ?? "auto").Trim().ToLowerInvariant();
+    if (next.Mode is not ("auto" or "off" or "on"))
+        return Results.BadRequest("mode must be auto, off or on");
+
+    next.Kelvin = Math.Clamp(next.Kelvin, WindowsNightLight.MinKelvin, WindowsNightLight.MaxKelvin);
+    next.Strength = Math.Clamp(next.Strength, 0, 100);
+    settings.NightLight = next;
+    SettingsStore.Save(settings);
+    pipeline.SetNightLight(next);
+    return Results.Accepted(value: new { settings.NightLight.Mode, settings.NightLight.Kelvin, settings.NightLight.Strength });
+});
+
 // Flat shape on purpose: it must match what the editor sends and reads, otherwise the page shows stale state
 // while the server has the setting (which is what made the checkbox appear not to save).
 app.MapGet("/api/blackbars", () => Results.Json(new
@@ -322,6 +384,7 @@ Console.WriteLine($"wledorch-capture listening on http://{options.Host}:{options
 Console.WriteLine($"  source   : {source.Name} ({source.Width}x{source.Height}, readback {source.Readback})");
 Console.WriteLine($"  sink     : {sink.Name}");
 Console.WriteLine($"  target   : {options.Fps:0} fps");
+Console.WriteLine($"  night    : {pipeline.GetNightLight()}");
 if (source is DdaFrameSource ddaInfo)
     Console.WriteLine($"  output   : {ddaInfo.OutputInfo}");
 
@@ -400,6 +463,13 @@ namespace AmbilightCaptureServer
         public int SelfTestSeconds { get; set; }
         public string Transfer { get; set; } = "auto";
         public double? HdrWhiteNits { get; set; }
+
+        /// <summary>Night Light mode: auto (follow Windows), off, or on (force --night-light-kelvin).</summary>
+        public string? NightLight { get; set; }
+
+        public int? NightLightKelvin { get; set; }
+
+        public int? NightLightStrength { get; set; }
         public bool NoHttp { get; set; }
         public bool BlitBench { get; set; }
 
@@ -428,6 +498,9 @@ namespace AmbilightCaptureServer
                     case "--selftest": o.SelfTestSeconds = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                     case "--transfer": o.Transfer = Next(); break;
                     case "--hdr-white": o.HdrWhiteNits = double.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--night-light": o.NightLight = Next(); break;
+                    case "--night-light-kelvin": o.NightLightKelvin = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                    case "--night-light-strength": o.NightLightStrength = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                     case "--no-http": o.NoHttp = true; break;
                     case "--blit-bench": o.BlitBench = true; break;
                     default: throw new ArgumentException($"unknown option: {args[i]}");

@@ -86,12 +86,17 @@ core** in total, and it idles to nearly nothing when the screen does not change 
 the compositor produces a new one). For comparison, Hyperion.ng's capture cost ~7 % on the same machine.
 
 Also in place: tone mapping from the HDR surface with a configurable SDR-white reference (the exposure knob),
-HSV colour correction, and opt-in black-bar detection that clips zones to the picture.
+HSV colour correction, opt-in black-bar detection that clips zones to the picture, and **Night Light awareness** -
+Windows tints the display after the compositor, so the capture never contains it and the same white-point
+adaptation is applied to the zone colours instead (read from the CloudStore registry, re-read every 5 s).
 
 ## Known gaps
 
 - **Wayland capture is not implemented.** `--source` supports `dda`, `gdi` and `synthetic`; on KDE the tray app
   runs but capture falls back to `synthetic` until an xdg-desktop-portal + PipeWire backend exists.
+- The capture server self-heals the common Windows freeze (Desktop Duplication ending on a mode change, HDR
+  toggle, display sleep or driver reset): it re-acquires the duplication, or rebuilds the device, and logs a
+  `[recover]` line. `POST /api/source/recover` forces the same path by hand.
 - One capture server can drive several WLED devices - one output each, every output mirroring the same picture
   resampled to its own length - but there is no per-zone routing across devices.
 - Zones are rectangles: dragged in the editor, or generated as a ring. No polygons, masks or per-zone curves.
