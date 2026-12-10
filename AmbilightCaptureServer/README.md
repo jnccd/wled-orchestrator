@@ -1,4 +1,4 @@
-# AmbilightCaptureServer
+﻿# AmbilightCaptureServer
 
 A small, dependency-free capture service that turns screen regions into WLED colours.
 
@@ -221,9 +221,11 @@ fullscreen transition, the display sleeping, a driver reset. Every call then ret
 a capture loop that ignores it simply freezes - which looks exactly like "the LEDs stopped updating and only a
 restart helps".
 
-The DDA backend now treats those HRESULTs (`ACCESS_LOST`, `DEVICE_REMOVED`, `DEVICE_RESET`, `INVALID_CALL`) as
-"rebuild me", and the pipeline watches for it: 45 consecutive frames that reported an *error* (as opposed to
-"no new frame", which a static desktop produces legitimately) trigger a recovery, at most every 10 s. Recovery is
+The DDA backend treats those HRESULTs (`ACCESS_LOST`, `DEVICE_REMOVED`, `DEVICE_RESET`, `INVALID_CALL`) as
+"rebuild me", and the pipeline watches for it: 45 consecutive frames that reported an *error* trigger a recovery,
+at most every 10 s. `DXGI_ERROR_WAIT_TIMEOUT` — "nothing was presented within the acquire window" — is classified
+as **not** an error: it is the normal answer on an idle desktop, and counting it made the watchdog rebuild the
+duplication on a timer forever. Recovery is
 two-level and cheap - re-acquire the duplication first (device and output are usually fine), only then rebuild the
 device and output. Each one logs a `[recover] ...` line to stderr, which the tray app's log window shows.
 

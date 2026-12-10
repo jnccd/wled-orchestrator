@@ -286,9 +286,14 @@ public sealed class CapturePipeline : IDisposable
                     _captureErrorStreak = 0;
 
                     if (_source is IRecoverableFrameSource recoverable)
+                    {
+                        // Name the error that triggered it: a recurring recovery is only diagnosable with the cause,
+                        // not with the fact that it happened.
+                        string trigger = _source.LastError!;
                         Console.Error.WriteLine(recoverable.Recover(out string? note)
-                            ? $"[recover] {note}"
-                            : $"[recover] could not recover: {note}");
+                            ? $"[recover] {note} (triggered by: {trigger})"
+                            : $"[recover] could not recover from '{trigger}': {note}");
+                    }
                 }
             }
             else

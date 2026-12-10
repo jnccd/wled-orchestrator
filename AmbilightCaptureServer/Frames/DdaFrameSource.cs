@@ -54,6 +54,12 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
     const int DeviceReset = unchecked((int)0x887A0007);
     const int InvalidCall = unchecked((int)0x887A0001);
 
+    /// <summary>
+    /// "No new desktop image within the acquire window". This is the *normal* answer on an idle desktop, not an
+    /// error: treating it as one makes the pipeline's watchdog rebuild the duplication on a timer, forever.
+    /// </summary>
+    const int WaitTimeout = unchecked((int)0x887A0027);
+
     // Preview: encoded on the capture thread, from the same surface the zones come from.
     volatile bool _previewRequested;
     double _hdrWhiteNits = 160;
@@ -249,6 +255,11 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
 
         if (acquired.Failure)
         {
+            // Idle desktop: nothing was presented inside the acquire window. Not an error, not a failure streak,
+            // and above all not something recovery can fix.
+            if (acquired.Code == WaitTimeout)
+                return false;
+
             _consecutiveFailures++;
             LastError = acquired.ToString();
 
