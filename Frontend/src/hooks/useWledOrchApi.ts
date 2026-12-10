@@ -155,14 +155,5 @@ export const setActivated = (args: { newActivated: boolean }) =>
     })
     .then((res) => res.data);
 
-export const setConsolidateDimming = (args: { newValue: boolean }) =>
-  apiClient
-    .put(`/state/consolidate-dimming`, null, {
-      params: {
-        newValue: args.newValue,
-      },
-    })
-    .then((res) => res.data);
-
 export const getThemeTypes = () =>
   apiClient.get<LedThemeTypes>(`/theme-types`).then((res) => res.data);

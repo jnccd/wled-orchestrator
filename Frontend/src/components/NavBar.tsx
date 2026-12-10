@@ -1,7 +1,6 @@
 import { Box, HStack, Text, useColorMode } from "@chakra-ui/react";
 import ColorModeSwitch from "./ColorModeSwitch";
 import WledOrchActivationSwitch from "./WledOrchActivationSwitch";
-import ConsolidationSwitch from "./ConsolidationSwitch";
 import { useMaxPageWidthStore } from "../hooks/useLocalStore";
 import { usePageWidthThreshold } from "../hooks/usePageWidthThreshold";
 
@@ -46,7 +45,6 @@ const NavBar = () => {
             Wled Orchestrator
           </Text>
           <HStack gap={5}>
-            <ConsolidationSwitch />
             <ColorModeSwitch></ColorModeSwitch>
             <WledOrchActivationSwitch></WledOrchActivationSwitch>
           </HStack>

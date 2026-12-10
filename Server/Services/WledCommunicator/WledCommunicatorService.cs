@@ -328,14 +328,6 @@ public class WledCommunicatorService(
     }
 
     /// <summary>
-    /// Gamma exponent applied to one segments colors (the segments own override if set, otherwise the
-    /// devices reported gamma). Used when dim colors are split into the global brightness so that the
-    /// total light output stays identical.
-    /// </summary>
-    public double GetEffectiveGammaExponent(LedSegment segment) =>
-        (ColorCorrections.GetValueOrDefault(segment.WledServerAddress) ?? WledColorCorrection.DefaultFallback).EffectiveGammaExponent(segment.GammaExponentOverride);
-
-    /// <summary>
     /// Releases a WLED server from realtime mode (the timeout byte of 255 keeps it in live mode
     /// indefinitely otherwise), so it can go back to its own effects. Called when the server is
     /// deactivated or has nothing left to display.

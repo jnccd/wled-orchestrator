@@ -29,21 +29,5 @@ public static class RegisterEndpoints
 
             return Results.Accepted();
         });
-
-        // Switching this at runtime is safe: the update loop reads it every tick and takes care of the
-        // brightness/color ordering when the mode changes (see UpdaterService).
-        app.MapPut("/state/consolidate-dimming", (
-            [FromServices] DataStoreService dataStore,
-            [Required] bool newValue) =>
-        {
-            lock (dataStore.lockject)
-            {
-                dataStore.Data.ConsolidateDimmingIntoBrightness = newValue;
-
-                dataStore.Save();
-            }
-
-            return Results.Accepted();
-        });
     }
 }
