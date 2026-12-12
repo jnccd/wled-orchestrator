@@ -107,3 +107,8 @@ adaptation is applied to the zone colours instead (read from the CloudStore regi
   under `bin/` and are not tracked.
 - `WledOrchestrator.sln` contains `Server`; the capture server and its tray wrapper build as their own projects.
 - The Nix files (`flake.nix`, `shell.nix`) describe the dev environment used on the Linux hosts.
+- The capture projects' folders may carry an explicit integrity label, and the two symptoms pull in opposite
+  directions: a build from Low-integrity tooling fails with *access denied* on Medium files, while the desktop app's
+  tray icon only appears when the app runs at **Medium** (Explorer ignores lower-integrity notifications).
+  `.\reset-permissions.ps1` repairs inherited permissions and unblocks files while keeping the labels; add `-Low`
+  when sandboxed tooling has to write there.

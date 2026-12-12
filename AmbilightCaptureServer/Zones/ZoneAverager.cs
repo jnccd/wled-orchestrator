@@ -205,6 +205,12 @@ public sealed unsafe class ZoneAverager
                         double r = (v & 0x3FF) / 1023.0;
                         double g = ((v >> 10) & 0x3FF) / 1023.0;
                         double b = ((v >> 20) & 0x3FF) / 1023.0;
+
+                        // A 10 bit HDR surface carries PQ (ST.2084) codes; an SDR one carries sRGB-ish codes.
+                        if (Transfer == TransferFunction.Pq)
+                        {
+                            r = Pq(r); g = Pq(g); b = Pq(b);
+                        }
                         sr += r; sg += g; sb += b;
                         stats.Add(0.2126 * r + 0.7152 * g + 0.0722 * b);
                         n++;
@@ -213,7 +219,11 @@ public sealed unsafe class ZoneAverager
 
                 if (n == 0) return default;
                 double dr = sr / n, dg = sg / n, db = sb / n;
-                return new Rgb(Lut(SrgbToLinear(dr)), Lut(SrgbToLinear(dg)), Lut(SrgbToLinear(db)));
+
+                // PQ codes were already converted to linear above; sRGB codes still need decoding.
+                return Transfer == TransferFunction.Pq
+                    ? new Rgb(Lut(dr), Lut(dg), Lut(db))
+                    : new Rgb(Lut(SrgbToLinear(dr)), Lut(SrgbToLinear(dg)), Lut(SrgbToLinear(db)));
             }
 
             case FrameFormat.Rgba8:

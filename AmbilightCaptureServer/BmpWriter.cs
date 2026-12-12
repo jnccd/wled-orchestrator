@@ -12,11 +12,20 @@ namespace AmbilightCaptureServer;
 /// </summary>
 public static unsafe class BmpWriter
 {
-    public static byte[]? Write(byte* source, int width, int height, int pitch, FrameFormat format, TransferFunction transfer, int maxWidth, double hdrWhiteNits = 160)
+        /// <summary>
+    /// Encodes a BMP of the frame.
+    ///
+    /// <paramref name="rowStep"/> &gt; 1 means the buffer at <paramref name="source"/> holds only every nth *row* of a
+    /// frame that is <paramref name="height"/> rows tall - which is how the preview is made cheap: the copy out of
+    /// the duplicated surface only takes the rows the preview needs (a quarter of them), instead of a whole 4K
+    /// float frame. Horizontal sampling still happens here, so the output keeps the right aspect ratio.
+    /// </summary>
+    public static byte[]? Write(byte* source, int width, int height, int pitch, FrameFormat format, TransferFunction transfer, int maxWidth, double hdrWhiteNits = 160, int rowStep = 1)
     {
         if (source == null || width <= 0 || height <= 0)
             return null;
 
+        rowStep = Math.Max(1, rowStep);
         int scale = Math.Max(1, (int)Math.Ceiling((double)width / Math.Max(1, maxWidth)));
         int outW = Math.Max(1, width / scale);
         int outH = Math.Max(1, height / scale);
@@ -40,7 +49,7 @@ public static unsafe class BmpWriter
         int offset = 54;
         for (int y = outH - 1; y >= 0; y--)          // BMP rows are bottom-up
         {
-            byte* row = source + (long)(y * scale) * pitch;
+            byte* row = source + (long)(y * scale / rowStep) * pitch;
             for (int x = 0; x < outW; x++)
             {
                 byte r, g, b;

@@ -1,4 +1,4 @@
-﻿# AmbilightCaptureServer
+# AmbilightCaptureServer
 
 A small, dependency-free capture service that turns screen regions into WLED colours.
 
@@ -235,6 +235,65 @@ path is available by hand, without restarting the process:
 ```powershell
 curl -X POST http://127.0.0.1:7800/api/source/recover
 ```
+## GPU memory
+
+Task Manager attributes far more "dedicated GPU memory" to this process than it allocates, which is worth knowing
+before chasing it. Measured on a 4K HDR desktop with 80 zones (Windows `GPU Process Memory` counters, per PID):
+
+| | MB |
+|---|---|
+| dedicated usage | 284 |
+| local usage | 93 |
+| shared / non-local | 3.5 |
+
+The breakdown:
+
+| what | size | ours to free? |
+|---|---|---|
+| zone-tile staging texture (80 zones, 10x9 tiles of 64 px, FP16) | ~2.5 MB | yes, shrinks with the zone count |
+| editor preview staging | ~16 MB (was 66) | **freed 20 s after the editor stops polling** |
+| the duplicated desktop surface(s) held by the compositor on our behalf | 2-3 x 66 MB | **no** - Desktop Duplication is a borrowed 4K FP16 frame, several buffered |
+| driver/D3D device overhead | ~20 MB | no |
+
+So of the ~284 MB, only a few MB are our own; the duplicated surface is inherent to capturing a 4K HDR desktop at
+all (8-bit would halve it, and is exactly the fidelity this project exists to keep). Two things were done about the
+part we control:
+
+- the preview copies only **every 4th row** of the frame (a 960 px preview cannot show more), so its staging
+  texture is 16 MB instead of 66, and the copy touches a quarter of the pixels;
+- that staging texture is **released after 20 s** without a preview request, so closing the editor tab gives the
+  memory back.
+
+`GET /api/vram` reports it, so the numbers can be checked rather than guessed:
+
+```json
+{ "usageMb": 71.0, "budgetMb": 7256.0, "ownTexturesMb": 18.4,
+  "zoneTilesMb": 2.5, "previewMb": 15.8 }
+```
+
+`usageMb` is DXGI's accounting for this process; the gap to the duplicate surface is exactly the compositor's frame.
+
+### Asking for a 10-bit surface instead of FP16
+
+`--surface 10bit` requests `R10G10B10A2_UNorm` first (falling back to FP16, then BGRA8). On a 4K HDR desktop the
+compositor can hand over the composition as 10-bit PQ instead of 16-bit float scRGB - **half the bytes per pixel**
+(33 MB per frame instead of 66), which halves the largest allocation attributed to this process. It is opt-in
+because it depends on the driver: if the format is not offered, the request falls through to FP16 and nothing
+changes.
+
+Both decode correctly, which is the point: FP16 is linear light, and 10-bit on a PQ output is decoded through the
+ST.2084 EOTF (`--transfer pq` does the same thing by hand). Fidelity is not the trade - 1024 levels per channel is
+far beyond what 8-bit LED output resolves - whereas the 8-bit surface Windows offers is *not* equivalent: DWM hands
+that one over after its own tone mapping, which is what looked washed out earlier.
+
+`GET /api/health` reports the surface that actually arrived (`format`), so the effect is checkable:
+
+```powershell
+AmbilightCaptureServer.exe --surface 10bit
+curl http://127.0.0.1:7800/api/health   # "format": "Rgb10a2"
+curl http://127.0.0.1:7800/api/vram     # dedicated usage should be ~half of the FP16 run
+```
+
 ## Known limitations
 
 - **DDA needs the duplicator.** Hyperion or OBS display capture can hold it first; run them with a non-duplication

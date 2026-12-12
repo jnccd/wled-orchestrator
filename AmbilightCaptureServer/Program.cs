@@ -38,7 +38,7 @@ source = options.Source.ToLowerInvariant() switch
     "gdi" => TryOpen(() => new GdiFrameSource(), "gdi") ?? new SyntheticFrameSource(),
     // DDA is the default; when it is unavailable (no DXGI 1.2+, RDP session, another capturer holding the
 // output) step down to GDI before giving up on real pixels entirely.
-            "dda" => TryOpen(() => new DdaFrameSource(options.Display), "dda")
+            "dda" => TryOpen(() => new DdaFrameSource(options.Display, options.Surface == "10bit"), "dda")
                      ?? TryOpen(() => new GdiFrameSource(), "gdi (dda unavailable)")
                      ?? new SyntheticFrameSource(),
     _ => new SyntheticFrameSource(),
@@ -181,6 +181,27 @@ app.MapGet("/api/screen", () =>
 });
 
 app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
+
+// Where the GPU memory goes: DXGI's own accounting for this process, plus the two textures we allocate.
+app.MapGet("/api/vram", () =>
+{
+    if (source is not DdaFrameSource dda)
+        return Results.Json(new { available = false, backend = source.Name });
+
+    var (usage, budget) = dda.LocalMemory();
+    var (tiles, preview) = dda.OwnTextureBytes();
+    return Results.Json(new
+    {
+        available = true,
+        usageMb = Math.Round(usage / 1048576.0, 1),
+        budgetMb = Math.Round(budget / 1048576.0, 1),
+        ownTexturesMb = Math.Round((tiles + preview) / 1048576.0, 1),
+        zoneTilesMb = Math.Round(tiles / 1048576.0, 1),
+        previewMb = Math.Round(preview / 1048576.0, 1),
+        note = "the duplicated desktop surface is allocated by the compositor on our behalf " +
+               "(several 4K float frames) and is not ours to free",
+    });
+});
 
 // Manual capture reset: the same path the watchdog takes, for a frozen strip that recovers on a restart today.
 app.MapPost("/api/source/recover", () =>
@@ -464,6 +485,11 @@ namespace AmbilightCaptureServer
         public string Transfer { get; set; } = "auto";
         public double? HdrWhiteNits { get; set; }
 
+        /// <summary>
+        /// Which composition format to ask DDA for: "float" (default, scRGB FP16) or "10bit" (PQ, half the VRAM).
+        /// </summary>
+        public string Surface { get; set; } = "float";
+
         /// <summary>Night Light mode: auto (follow Windows), off, or on (force --night-light-kelvin).</summary>
         public string? NightLight { get; set; }
 
@@ -497,6 +523,7 @@ namespace AmbilightCaptureServer
                     case "--tile": o.Tile = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                     case "--selftest": o.SelfTestSeconds = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                     case "--transfer": o.Transfer = Next(); break;
+                    case "--surface": o.Surface = Next(); break;
                     case "--hdr-white": o.HdrWhiteNits = double.Parse(Next(), CultureInfo.InvariantCulture); break;
                     case "--night-light": o.NightLight = Next(); break;
                     case "--night-light-kelvin": o.NightLightKelvin = int.Parse(Next(), CultureInfo.InvariantCulture); break;

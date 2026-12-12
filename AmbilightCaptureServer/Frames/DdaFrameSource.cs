@@ -62,6 +62,7 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
 
     // Preview: encoded on the capture thread, from the same surface the zones come from.
     volatile bool _previewRequested;
+    long _lastPreviewRequestMs;
     double _hdrWhiteNits = 160;
     int _previewMaxWidth = 960;
     byte[]? _previewBmp;
@@ -69,9 +70,15 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
     int _fullStagingW, _fullStagingH;
     uint _fullStagingFormat;
 
-    public DdaFrameSource(int display = 0)
+    readonly bool _prefer10Bit;
+
+    /// <summary>True when the output itself is PQ/HDR10, which is what makes a 10 bit surface PQ-encoded.</summary>
+    bool _displayIsPq;
+
+    public DdaFrameSource(int display = 0, bool prefer10Bit = false)
     {
         Display = display;
+        _prefer10Bit = prefer10Bit;
         Open();
     }
 
@@ -128,14 +135,11 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
                 bool scRgb = desc1.ColorSpace is ColorSpaceType.RgbFullG10NoneP709;
                 bool hdr = pq || scRgb;
 
-                // A PQ composition surface carries ST.2084 code values, not linear light. Treating those as
-                // linear is what made everything overbright: mid-grey sits near 0.5 in PQ but 0.18 in linear.
-                // Measured on a PQ desktop: the duplicated float surface already carries display-referred
-                // codes, so it must be passed through. Use --transfer pq to apply the ST.2084 EOTF instead,
-                // or --transfer linear for an scRGB surface.
-                // The output colour space describes the DISPLAY (PQ here), not the duplication surface: DWM
-                // composes in scRGB and converts to PQ at scanout, so an FP16 frame is always scRGB linear
-                // (1.0 = 80 nits). The desktop SDR white is folded in via HdrWhiteNits.
+                // The output colour space describes the DISPLAY, not the duplication surface: DWM composes in
+                // scRGB, so an FP16 frame is linear light (1.0 = 80 nits) and a 10 bit one is PQ-encoded when the
+                // display is PQ. EnsureStaging picks the transfer function from the surface that actually arrives;
+                // --transfer still overrides it for the odd driver that reports the output wrong.
+                _displayIsPq = pq;
                 Transfer = TransferFunction.Linear;
                 OutputInfo = $"{Width}x{Height} {(hdr ? "HDR" : "SDR")} {desc1.ColorSpace} {desc1.BitsPerColor}bpc";
             }
@@ -160,7 +164,47 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
         // DuplicateOutput returns the 8 bit composition even on an HDR desktop, which is what made the colours
         // washed out. IDXGIOutput5::DuplicateOutput1 lets us name the formats we can handle, and the OS then
         // delivers the scRGB float surface.
-        _duplication = TryDuplicateFloat() ?? _output1.DuplicateOutput(_device!);
+        _duplication = TryDuplicatePreferred() ?? _output1.DuplicateOutput(_device!);
+    }
+
+    /// <summary>
+    /// Asks for the composition format we would rather have.
+    ///
+    /// A 4K HDR desktop can be handed over as 16 bit float scRGB (66 MB per frame) or as 10 bit PQ (33 MB), and the
+    /// duplication surface is by far the largest GPU allocation attributed to this process. Formats are tried in the
+    /// requested order and the OS picks the first it supports. Both decode correctly - FP16 as linear light, 10 bit
+    /// PQ through the ST.2084 EOTF - so the only difference is memory, not fidelity: 1024 levels per channel is far
+    /// beyond what 8 bit LED output resolves.
+    /// </summary>
+    IDXGIOutputDuplication? TryDuplicatePreferred()
+    {
+        try
+        {
+            using var output5 = _output1!.QueryInterfaceOrNull<IDXGIOutput5>();
+            if (output5 is null)
+                return null;
+
+            var formats = _prefer10Bit
+                ? new[]
+                {
+                    Vortice.DXGI.Format.R10G10B10A2_UNorm,
+                    Vortice.DXGI.Format.R16G16B16A16_Float,
+                    Vortice.DXGI.Format.B8G8R8A8_UNorm,
+                }
+                : new[]
+                {
+                    Vortice.DXGI.Format.R16G16B16A16_Float,
+                    Vortice.DXGI.Format.R10G10B10A2_UNorm,
+                    Vortice.DXGI.Format.B8G8R8A8_UNorm,
+                };
+
+            return output5.DuplicateOutput1(_device!, formats);
+        }
+        catch
+        {
+            // Older outputs or drivers: the plain duplication still works, just without the format choice.
+            return null;
+        }
     }
 
     IDXGIOutputDuplication? TryDuplicateFloat()
@@ -193,6 +237,15 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
             24 => FrameFormat.Rgb10a2,          // R10G10B10A2_UNORM
             28 => FrameFormat.Rgba8,            // R8G8B8A8_UNORM
             _ => FrameFormat.Bgra8,
+        };
+
+        // The transfer function follows the surface that actually arrived, not the display: FP16 is scRGB linear,
+        // 10 bit on an HDR output is PQ, and anything 8 bit is display-referred sRGB.
+        Transfer = Format switch
+        {
+            FrameFormat.Rgba16Float => TransferFunction.Linear,
+            FrameFormat.Rgb10a2 => _displayIsPq ? TransferFunction.Pq : TransferFunction.Srgb,
+            _ => TransferFunction.Srgb,
         };
 
         _columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(zoneCount)));
@@ -347,6 +400,7 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
     public bool TryCapturePreview(int maxWidth, double hdrWhiteNits, out byte[]? bmp)
     {
         _hdrWhiteNits = hdrWhiteNits;
+        _lastPreviewRequestMs = Environment.TickCount64;
         _previewMaxWidth = maxWidth;
         _previewRequested = true;
         bmp = _previewBmp;
@@ -354,21 +408,27 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
     }
 
     /// <summary>
-    /// Copies the whole duplicated surface once and encodes it. On demand only (the editor polls at ~1 Hz), and it
-    /// costs one ~33-66 MB copy - which is exactly why the steady-state path copies zone tiles instead.
+    /// Copies the rows the preview needs out of the duplicated surface and encodes them.
+    ///
+    /// Only every <see cref="PreviewRowStep"/>th row is taken: a 960 px wide preview cannot show more than ~540 rows
+    /// anyway, so copying all 2160 of them would allocate a 66 MB staging texture for information that is thrown
+    /// away one step later. At step 4 that is ~17 MB instead - and the copy is a quarter of the pixels.
     /// </summary>
     byte[]? CaptureFullFrame(ID3D11Texture2D source, Texture2DDescription desc, int maxWidth)
     {
+        int step = PreviewRowStep;
+        int rows = (int)((desc.Height + step - 1) / step);
+
         if (_fullStaging is null
             || _fullStagingW != (int)desc.Width
-            || _fullStagingH != (int)desc.Height
+            || _fullStagingH != rows
             || _fullStagingFormat != (uint)desc.Format)
         {
             _fullStaging?.Dispose();
             _fullStaging = _device!.CreateTexture2D(new Texture2DDescription
             {
                 Width = desc.Width,
-                Height = desc.Height,
+                Height = (uint)rows,
                 MipLevels = 1,
                 ArraySize = 1,
                 Format = desc.Format,
@@ -379,22 +439,33 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
                 MiscFlags = ResourceOptionFlags.None,
             });
             _fullStagingW = (int)desc.Width;
-            _fullStagingH = (int)desc.Height;
+            _fullStagingH = rows;
             _fullStagingFormat = (uint)desc.Format;
         }
 
-        _context!.CopyResource(_fullStaging, source);
-        _context.Map(_fullStaging!, 0u, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped);
+        for (int row = 0; row < rows; row++)
+        {
+            uint srcY = (uint)Math.Min((long)row * step, desc.Height - 1);
+            _context!.CopySubresourceRegion(
+                _fullStaging!, 0u, 0u, (uint)row, 0u,
+                source, 0u,
+                new Box(0, (int)srcY, 0, (int)desc.Width, (int)srcY + 1, 1));
+        }
+
+        _context!.Map(_fullStaging!, 0u, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped);
         try
         {
             return BmpWriter.Write((byte*)mapped.DataPointer, (int)desc.Width, (int)desc.Height,
-                (int)mapped.RowPitch, Format, Transfer, maxWidth, _hdrWhiteNits);
+                (int)mapped.RowPitch, Format, Transfer, maxWidth, _hdrWhiteNits, step);
         }
         finally
         {
             _context.Unmap(_fullStaging!, 0u);
         }
     }
+
+    /// <summary>Rows kept for the editor preview: one in four of a 4K frame, which still leaves 540 rows.</summary>
+    const int PreviewRowStep = 4;
 
     public void EndFrame() => EndFrameCore();
 
@@ -424,6 +495,60 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
 
     /// <summary>How many times <see cref="Recover"/> has rebuilt the capture objects.</summary>
     public int Recoveries { get; private set; }
+
+    /// <summary>
+    /// GPU memory this process is charged for, as DXGI reports it (bytes), or (0, 0) when unknown.
+    ///
+    /// Worth knowing because the numbers are surprising: the zone-tile staging texture is ~3 MB, the optional
+    /// full-frame staging for the editor preview is one 4K float frame (~66 MB), and the duplicated desktop surface
+    /// itself is allocated by the compositor on our behalf - several 4K float frames, which is where most of the
+    /// "300 MB" in Task Manager comes from and what no amount of our own allocation can free.
+    /// </summary>
+    public (long Usage, long Budget) LocalMemory()
+    {
+        try
+        {
+            using var adapter3 = _adapter?.QueryInterfaceOrNull<IDXGIAdapter3>();
+            if (adapter3 is null)
+                return (0, 0);
+
+            var info = adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local);
+            return ((long)info.CurrentUsage, (long)info.Budget);
+        }
+        catch
+        {
+            return (0, 0);
+        }
+    }
+
+    /// <summary>Bytes held by our own textures: the zone-tile grid, plus the preview copy when allocated.</summary>
+    public (long Tiles, long Preview) OwnTextureBytes() =>
+        ((long)_stagingW * _stagingH * BytesPerPixel(_sourceFormat),
+         _fullStaging is null ? 0 : (long)_fullStagingW * _fullStagingH * BytesPerPixel(_fullStagingFormat));
+
+    static int BytesPerPixel(uint format) =>
+        format == (uint)Vortice.DXGI.Format.R16G16B16A16_Float ? 8 : 4;
+
+    /// <summary>
+    /// Frees the full-frame preview texture once nobody has looked at the editor for a while.
+    ///
+    /// It is a whole 4K float frame (~66 MB) and the editor polls the preview about once a second, so it is worth
+    /// keeping between polls - but not worth keeping for days after the tab was closed.
+    /// </summary>
+    public bool ReleaseIdlePreview(TimeSpan idle)
+    {
+        if (_fullStaging is null)
+            return false;
+
+        if (Environment.TickCount64 - _lastPreviewRequestMs < (long)idle.TotalMilliseconds)
+            return false;
+
+        _fullStaging.Dispose();
+        _fullStaging = null;
+        _fullStagingW = _fullStagingH = 0;
+        _fullStagingFormat = 0;
+        return true;
+    }
 
     private static bool IsFatal(int code) =>
         code is AccessLost or DeviceRemoved or DeviceReset or InvalidCall;

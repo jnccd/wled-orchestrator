@@ -51,6 +51,7 @@ public sealed class CapturePipeline : IDisposable
     // Watchdog state: consecutive frames that reported a real error, and when recovery last ran.
     int _captureErrorStreak;
     double _lastRecoveryMs = double.NegativeInfinity;
+    double _lastIdleSweepMs = double.NegativeInfinity;
 
     // The display's Night Light tint, applied to the zone colours right before they are published.
     readonly NightLight.NightLightFilter _nightLight = new();
@@ -302,6 +303,15 @@ public sealed class CapturePipeline : IDisposable
             }
 
             double now = clock.Elapsed.TotalMilliseconds;
+
+            // Give the preview texture back once the editor has stopped asking: it is a full 4K float frame (~66 MB)
+            // and there is no reason to hold it for days after the tab was closed.
+            if (now - _lastIdleSweepMs >= 5000)
+            {
+                _lastIdleSweepMs = now;
+                if (_source is DdaFrameSource idle && idle.ReleaseIdlePreview(TimeSpan.FromSeconds(20)))
+                    Console.Error.WriteLine("[vram] released the idle preview texture (66 MB)");
+            }
             if (now - fpsWindowStart >= 1000)
             {
                 _measuredFps = fpsWindowFrames * 1000.0 / (now - fpsWindowStart);
