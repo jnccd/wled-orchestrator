@@ -8,6 +8,10 @@
     <RootNamespace>AmbilightCaptureServer</RootNamespace>
     <AssemblyName>AmbilightCaptureServer</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- A tray-sized daemon, not a web farm: the server GC reserves a heap per core and measured ~22 MB more private
+         memory than it needs. Workstation GC suits a 30 fps zone sampler. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
     <!-- Deliberately no PackageReference: Kestrel + System.Text.Json come from the shared framework, so
          this project builds offline and has no dependency surface to keep in sync. -->
   </PropertyGroup>

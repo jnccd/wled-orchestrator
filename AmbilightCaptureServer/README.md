@@ -294,6 +294,29 @@ curl http://127.0.0.1:7800/api/health   # "format": "Rgb10a2"
 curl http://127.0.0.1:7800/api/vram     # dedicated usage should be ~half of the FP16 run
 ```
 
+## Process memory (RAM)
+
+Task Manager's Memory column is private working set, and 166 MB was most of it accounted for by two things that had
+no business being that big:
+
+| what | before | now |
+|---|---|---|
+| GDI buffer for the editor preview / black-bar grid | a full-screen DIB: **33 MB** at 4K, held for the process lifetime | allocated at the size it is asked for: ~2 MB for a 960 px preview, ~0.2 MB for the 320 px luma grid |
+| GC | server GC (a heap per core) | workstation GC, which measured **~22 MB less** private memory |
+| everything else | ASP.NET Core + Kestrel + the D3D11 device and duplication bookkeeping | unchanged |
+
+Measured with `--source dda` (private memory, which is what Task Manager shows):
+
+| state | before | now |
+|---|---|---|
+| idle | 121.6 MB | **57.7 MB** |
+| editor preview polled once a second | ~122 MB | **66.6 MB** |
+
+For comparison the same build with `--source synthetic` sits at **19.5 MB**, so ~38 MB of the DDA figure is the
+D3D11 device plus Desktop Duplication's own bookkeeping - inherent to the capture path, not allocation we control.
+
+`GET /api/vram` covers the GPU side (the preview staging texture is released 20 s after the editor stops asking).
+
 ## Known limitations
 
 - **DDA needs the duplicator.** Hyperion or OBS display capture can hold it first; run them with a non-duplication
