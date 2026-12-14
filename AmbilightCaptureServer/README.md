@@ -326,9 +326,14 @@ Staying in live mode holds the strip black until the DNRGB realtime timeout (255
 
 It happens on every graceful path:
 
-- `POST /api/shutdown` - blanks the strip and stops the host (what the tray app's Quit uses),
+- `POST /api/shutdown` - stops the capture loop, **then** blanks the strip and stops the host (what the tray app's
+  Quit uses),
 - host stop / Ctrl+C / `SIGTERM` (the host lifetime trigger),
 - `CapturePipeline.Dispose()` as a backstop.
+
+The order is the whole point: blanking while the capture loop is still running looks like black for a few
+milliseconds and then the last picture again, because the loop keeps sending frames. `BlankOnExit()` therefore
+clears the running flag, joins the loop, and only then sends the black frame - so it is the last thing on the wire.
 
 A force kill (Task Manager, `SIGKILL`) cannot run any of this - WLED then keeps the last frame until its realtime
 timeout. `POST /api/stop` still blanks **and** swaps the sink out, which is what the orchestrator uses when a group

@@ -386,7 +386,12 @@ public sealed class CapturePipeline : IDisposable
     /// strip long after the capture server went quiet.
     /// </summary>
     /// <summary>
-    /// Sends one black frame, so the strip does not stay frozen on the last captured colour after the server goes.
+    /// Stops the capture loop and then sends one black frame, so the strip does not stay frozen on the last captured
+    /// colour after the server goes.
+    ///
+    /// The order matters: blanking while the loop is still running is useless, because the loop keeps sending frames
+    /// and the strip returns to the last picture a few milliseconds later. Stop producing first, join, then blank -
+    /// that way the black frame is the last thing on the wire.
     ///
     /// Called on every orderly shutdown path (host stopping, pipeline disposal, and via POST /api/shutdown from the
     /// tray wrapper, which otherwise kills the child without letting it clean up). Guarded so a double shutdown path
@@ -396,6 +401,9 @@ public sealed class CapturePipeline : IDisposable
     {
         if (Interlocked.Exchange(ref _blankedOnExit, 1) != 0)
             return;
+
+        _running = false;
+        try { _thread?.Join(TimeSpan.FromSeconds(2)); } catch { /* already gone */ }
 
         SendBlackFrame();
     }
