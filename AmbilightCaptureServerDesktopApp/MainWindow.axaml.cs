@@ -132,4 +132,6 @@ public partial class MainWindow : Window
 
     private void OnRestartClicked(object? sender, RoutedEventArgs e) => App.RestartServer();
 
+    private void OnQuitClicked(object? sender, RoutedEventArgs e) => App.QuitApp();
+
 }

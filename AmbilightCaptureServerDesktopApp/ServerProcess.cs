@@ -151,8 +151,25 @@ public sealed class ServerProcess(string[] forwardedArgs) : IDisposable
         {
             if (!process.HasExited)
             {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
+                // Ask for an orderly shutdown first. The server sends one black frame on its way out, so the strip
+                // goes dark instead of staying frozen on the last captured picture; Kill() gives it no chance to do
+                // that. Short timeout: a server that cannot answer is still terminated below.
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(800) };
+                    http.PostAsync($"http://127.0.0.1:{ServerOptions.Port}/api/shutdown", null)
+                        .Wait(TimeSpan.FromMilliseconds(800));
+                }
+                catch
+                {
+                    // Not reachable (still starting, or headless): fall through to the kill.
+                }
+
+                if (!process.WaitForExit(1500))
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(5000);
+                }
             }
         }
         catch (Exception ex)

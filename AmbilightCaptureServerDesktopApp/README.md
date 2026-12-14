@@ -10,7 +10,9 @@ Nothing about capture, zones or colours lives here.
 ## What it does
 
 - **Starts the server at launch** and stops it on exit (also on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`, so a logout
-  does not orphan the server holding the port).
+  does not orphan the server holding the port). On an orderly exit it asks the server to shut down
+  (`POST /api/shutdown`) before anything else, which makes the server send one black frame to the strip - a forced
+  kill would leave WLED frozen on the last captured colour.
 - **No window at startup.** The window is an on-demand log view; closing or minimizing it hides to the tray.
 - **Tray menu:** Show log, Open editor, Restart server, Quit. The tooltip shows the URL and whether the server is
   running.

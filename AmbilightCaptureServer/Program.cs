@@ -232,6 +232,15 @@ app.MapGet("/api/ledframe", () =>
     });
 });
 
+// Orderly shutdown: blanks the strip and stops the host. The tray wrapper calls this before it terminates the child,
+// because a force-kill leaves WLED holding the last captured frame forever.
+app.MapPost("/api/shutdown", () =>
+{
+    pipeline.BlankOnExit();
+    app.Lifetime.StopApplication();
+    return Results.Accepted();
+});
+
 app.MapPost("/api/stop", () =>
 {
     pipeline.SendBlackFrame();

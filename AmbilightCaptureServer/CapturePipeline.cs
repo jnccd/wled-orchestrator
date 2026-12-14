@@ -48,6 +48,9 @@ public sealed class CapturePipeline : IDisposable
     int _ledCount;
     volatile ColorSettings _color = new();
 
+    /// <summary>0 until the exit black frame has been sent; 1 afterwards.</summary>
+    int _blankedOnExit;
+
     // Watchdog state: consecutive frames that reported a real error, and when recovery last ran.
     int _captureErrorStreak;
     double _lastRecoveryMs = double.NegativeInfinity;
@@ -382,6 +385,21 @@ public sealed class CapturePipeline : IDisposable
     /// realtime timeout expires (255 s in our DNRGB header), so "stopped" still looked like stale colours on the
     /// strip long after the capture server went quiet.
     /// </summary>
+    /// <summary>
+    /// Sends one black frame, so the strip does not stay frozen on the last captured colour after the server goes.
+    ///
+    /// Called on every orderly shutdown path (host stopping, pipeline disposal, and via POST /api/shutdown from the
+    /// tray wrapper, which otherwise kills the child without letting it clean up). Guarded so a double shutdown path
+    /// cannot blank twice.
+    /// </summary>
+    public void BlankOnExit()
+    {
+        if (Interlocked.Exchange(ref _blankedOnExit, 1) != 0)
+            return;
+
+        SendBlackFrame();
+    }
+
     public void SendBlackFrame()
     {
         try
@@ -498,12 +516,17 @@ public sealed class CapturePipeline : IDisposable
         _running = false;
         _thread?.Join(TimeSpan.FromSeconds(2));
 
+        // Leave the strip dark rather than frozen on whatever the last frame happened to be.
+        BlankOnExit();
+
         foreach (var sink in _retired)
         {
             try { sink.Release(); sink.Dispose(); } catch { }
         }
 
-        _sink.Release();
+        // Deliberately no Release() on the live sink here: leaving live mode would make WLED immediately show its own
+        // content again, undoing the black frame. Staying in live mode holds the strip dark until the realtime
+        // timeout (255 s in the DNRGB header) expires and WLED falls back on its own.
         _sink.Dispose();
         _source.Dispose();
     }

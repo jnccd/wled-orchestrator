@@ -317,6 +317,23 @@ D3D11 device plus Desktop Duplication's own bookkeeping - inherent to the captur
 
 `GET /api/vram` covers the GPU side (the preview staging texture is released 20 s after the editor stops asking).
 
+## Shutdown blanks the strip
+
+The last thing the capture server does on an orderly exit is send **one black frame** over the same realtime
+channel, so the strip goes dark instead of freezing on whatever the last captured picture was. It is not
+followed by a live-mode release: that would make WLED immediately show its own content again, undoing the blank.
+Staying in live mode holds the strip black until the DNRGB realtime timeout (255 s) expires.
+
+It happens on every graceful path:
+
+- `POST /api/shutdown` - blanks the strip and stops the host (what the tray app's Quit uses),
+- host stop / Ctrl+C / `SIGTERM` (the host lifetime trigger),
+- `CapturePipeline.Dispose()` as a backstop.
+
+A force kill (Task Manager, `SIGKILL`) cannot run any of this - WLED then keeps the last frame until its realtime
+timeout. `POST /api/stop` still blanks **and** swaps the sink out, which is what the orchestrator uses when a group
+stops being screen-driven.
+
 ## Known limitations
 
 - **DDA needs the duplicator.** Hyperion or OBS display capture can hold it first; run them with a non-duplication

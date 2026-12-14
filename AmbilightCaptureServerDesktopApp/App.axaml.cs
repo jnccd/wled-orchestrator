@@ -165,6 +165,9 @@ public partial class App : Avalonia.Application
     /// <summary>Stops and restarts the wrapped server; used after rebuilding it.</summary>
     internal static void RestartServer() => (Current as App)?.RestartServerInternal();
 
+    /// <summary>Quits the app; used by the tray menu and the window's Quit button.</summary>
+    internal static void QuitApp() => (Current as App)?.Quit();
+
     private void RestartServerInternal()
     {
         _server?.Restart();
