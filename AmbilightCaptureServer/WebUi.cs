@@ -128,6 +128,27 @@ public static class WebUi
   <div class="muted">HDR white is the exposure knob for an HDR desktop: scRGB encodes 1.0 as 80 nits, so this is
   how bright SDR white is on your panel. Raise it if the picture is overexposed.</div>
 
+  <h2>Graphics</h2>
+  <div class="row">
+    <div><label>Sampling quality</label>
+      <select id="gQuality">
+        <option value="low">low &mdash; 16 px patches, up to 2&times;2 per zone</option>
+        <option value="medium">medium &mdash; 32 px patches, up to 2&times;2 per zone</option>
+        <option value="high">high &mdash; 64 px patches, up to 2&times;2 per zone</option>
+        <option value="max">max &mdash; one patch, the whole zone (exact)</option>
+      </select></div>
+  </div>
+  <div class="row end">
+    <div></div>
+    <div><button id="applyQuality" class="primary">Apply quality</button></div>
+  </div>
+  <div class="muted" id="gNote">sampling quality: unknown</div>
+  <div class="muted">Every level samples a grid spread evenly across each LED's zone; they differ in how much of it
+  is read. <b>max</b> copies the whole zone at full resolution (the exact average) &mdash; fewest copies but the most
+  pixels; <b>high</b>/<b>medium</b>/<b>low</b> take 64/32/16 px patches at the centres of the zone's quarters, i.e.
+  fewer pixels and less staging memory while still covering the whole zone. Applies immediately, no restart
+  needed.</div>
+
   <h2>Night light</h2>
   <div class="row">
     <div><label>Mode</label>
@@ -511,6 +532,23 @@ $('applyColor').onclick = async () => {
   } catch { }
 };
 
+async function loadQuality() {
+  try {
+    const q = await (await fetch('/api/quality')).json();
+    $('gQuality').value = q.quality;
+    $('gNote').textContent = `sampling quality: ${q.quality}`;
+  } catch { }
+}
+
+$('applyQuality').onclick = async () => {
+  const body = { quality: $('gQuality').value };
+  try {
+    const r = await fetch('/api/quality', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    $('gNote').textContent = r.ok ? `sampling quality: ${body.quality} (applied)` : `quality failed: ${r.status}`;
+    $('stat').textContent = r.ok ? 'graphics updated' : `graphics failed: ${r.status}`;
+  } catch { }
+};
+
 let bgTick = 0, bgUrl = null, bgBusy = false;
 
 // Fetch into a blob and only swap when it decodes, so a failed capture keeps the last good frame instead of
@@ -585,6 +623,7 @@ async function tick() {
 loadSettings();
 loadOutputs();
 loadNightLight();
+loadQuality();
   loadBars();
   refreshBg();
   window.addEventListener('resize', fitOverlay);

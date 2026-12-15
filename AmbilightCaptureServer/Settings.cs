@@ -74,7 +74,6 @@ public sealed class NightLightSettings
 {
     /// <summary>"auto" follows Windows, "off" ignores it, "on" forces <see cref="Kelvin"/>.</summary>
     public string Mode { get; set; } = "auto";
-
     /// <summary>Colour temperature used by mode "on". 6500 K means no tint at all.</summary>
     public int Kelvin { get; set; } = 3400;
 
@@ -91,6 +90,14 @@ public sealed class AppSettings
     public ColorSettings Color { get; set; } = new();
     public BlackBarSettings BlackBars { get; set; } = new();
     public NightLightSettings NightLight { get; set; } = new();
+
+    /// <summary>
+    /// How finely each zone is sampled: "low", "medium", "high" or "max".
+    ///
+    /// Every level samples a grid spread evenly over the zone; they differ in how much of the zone (and how many
+    /// patches) is read. "max" is one patch per zone - the whole zone at full resolution, i.e. the exact average.
+    /// </summary>
+    public string Quality { get; set; } = "high";
 }
 
 /// <summary>Persists <c>settings.json</c> next to the executable, written atomically.</summary>

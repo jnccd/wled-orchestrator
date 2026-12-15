@@ -150,6 +150,13 @@ public sealed unsafe class ZoneAverager
                 // scRGB linear is relative to 80 nits; scale to the desktop's SDR white before tone mapping.
                 double whiteScale = Math.Max(1e-3, HdrWhiteNits / 80.0);
 
+                // Average in display space, not in linear light.
+                //
+                // Averaging linear light is physically correct for radiance, but it lets a bright area dominate a
+                // dark one far beyond its share: 10% of a bright yellow window over 90% dark teal averages to
+                // roughly a third of the way to yellow once sRGB-encoded - the "log curve" the strip showed.
+                // Tone-map and encode each sample first, then average those code values, so the colour moves in
+                // proportion to how much of the zone is covered: a true visual average.
                 double sr = 0, sg = 0, sb = 0;
                 int n = 0;
                 for (int y = 0; y < tile.Height; y += stepY)
@@ -171,25 +178,26 @@ public sealed unsafe class ZoneAverager
                             g = HalfToFloat(p[1]) / whiteScale;
                             b = HalfToFloat(p[2]) / whiteScale;
                         }
-                        sr += r; sg += g; sb += b;
+
                         stats.Add(0.2126 * r + 0.7152 * g + 0.0722 * b);
+
+                        if (Encoding == FrameEncoding.Encoded)
+                        {
+                            r = SrgbToLinear(Math.Clamp(r, 0, 1));
+                            g = SrgbToLinear(Math.Clamp(g, 0, 1));
+                            b = SrgbToLinear(Math.Clamp(b, 0, 1));
+                        }
+
+                        sr += Lut(r);
+                        sg += Lut(g);
+                        sb += Lut(b);
                         n++;
                     }
                 }
 
                 if (n == 0) return default;
 
-                double ar = sr / n, ag = sg / n, ab = sb / n;
-                if (Encoding == FrameEncoding.Encoded)
-                {
-                    // Frame arrived display-referred: linearise the *average* (one pow per zone, not per
-                    // pixel) so it can share the tone-map LUT with linear frames.
-                    ar = SrgbToLinear(Math.Clamp(ar, 0, 1));
-                    ag = SrgbToLinear(Math.Clamp(ag, 0, 1));
-                    ab = SrgbToLinear(Math.Clamp(ab, 0, 1));
-                }
-
-                return new Rgb(Lut(ar), Lut(ag), Lut(ab));
+                return new Rgb((byte)Math.Round(sr / n), (byte)Math.Round(sg / n), (byte)Math.Round(sb / n));
             }
 
             case FrameFormat.Rgb10a2:
@@ -206,24 +214,30 @@ public sealed unsafe class ZoneAverager
                         double g = ((v >> 10) & 0x3FF) / 1023.0;
                         double b = ((v >> 20) & 0x3FF) / 1023.0;
 
-                        // A 10 bit HDR surface carries PQ (ST.2084) codes; an SDR one carries sRGB-ish codes.
                         if (Transfer == TransferFunction.Pq)
                         {
+                            // PQ is linear light over the code value: decode, then encode to display space exactly as
+                            // the float path does, so the average is taken in display space too.
                             r = Pq(r); g = Pq(g); b = Pq(b);
+                            stats.Add(0.2126 * r + 0.7152 * g + 0.0722 * b);
+                            sr += Lut(r);
+                            sg += Lut(g);
+                            sb += Lut(b);
                         }
-                        sr += r; sg += g; sb += b;
-                        stats.Add(0.2126 * r + 0.7152 * g + 0.0722 * b);
+                        else
+                        {
+                            // SDR 10 bit already is display-referred: average the codes directly.
+                            stats.Add(0.2126 * r + 0.7152 * g + 0.0722 * b);
+                            sr += r * 255.0;
+                            sg += g * 255.0;
+                            sb += b * 255.0;
+                        }
                         n++;
                     }
                 }
 
                 if (n == 0) return default;
-                double dr = sr / n, dg = sg / n, db = sb / n;
-
-                // PQ codes were already converted to linear above; sRGB codes still need decoding.
-                return Transfer == TransferFunction.Pq
-                    ? new Rgb(Lut(dr), Lut(dg), Lut(db))
-                    : new Rgb(Lut(SrgbToLinear(dr)), Lut(SrgbToLinear(dg)), Lut(SrgbToLinear(db)));
+                return new Rgb((byte)Math.Round(sr / n), (byte)Math.Round(sg / n), (byte)Math.Round(sb / n));
             }
 
             case FrameFormat.Rgba8:

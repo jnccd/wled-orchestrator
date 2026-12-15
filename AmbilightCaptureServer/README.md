@@ -250,7 +250,7 @@ The breakdown:
 
 | what | size | ours to free? |
 |---|---|---|
-| zone-tile staging texture (80 zones, 10x9 tiles of 64 px, FP16) | ~2.5 MB | yes, shrinks with the zone count |
+| zone-tile staging texture | ~2.5 MB at 64 px cells; **now ~12 MB** for a 4K ring (zones are ~128x130 px and now copied whole) | yes, scales with the zone size, capped at 24 MB |
 | editor preview staging | ~16 MB (was 66) | **freed 20 s after the editor stops polling** |
 | the duplicated desktop surface(s) held by the compositor on our behalf | 2-3 x 66 MB | **no** - Desktop Duplication is a borrowed 4K FP16 frame, several buffered |
 | driver/D3D device overhead | ~20 MB | no |
@@ -338,6 +338,65 @@ clears the running flag, joins the loop, and only then sends the black frame - s
 A force kill (Task Manager, `SIGKILL`) cannot run any of this - WLED then keeps the last frame until its realtime
 timeout. `POST /api/stop` still blanks **and** swaps the sink out, which is what the orchestrator uses when a group
 stops being screen-driven.
+
+## Zone sampling and graphics quality
+
+Every quality level samples a grid **spread evenly over each zone**; they differ in how much of the zone is read.
+Select it in the editor under **Graphics → Sampling quality** (persisted as `quality` in `settings.json`, changeable
+at runtime with `PUT /api/quality`). It is applied on the next frame - **no restart needed**.
+
+| quality | per zone | coverage of a 507x97 zone | staging (80-zone 4K ring) | typical frame time* |
+|---|---|---|---|---|
+| `low` | up to 2x2 patches of 16 px | 2.5% | 0.8 MB | ~5 ms |
+| `medium` | up to 2x2 patches of 32 px | 10% | 2.5 MB | ~5 ms |
+| `high` (default) | up to 2x2 patches of 64 px | 30% | 8.1 MB | ~12 ms |
+| `max` | **one patch = the whole zone**, every pixel | 100% | 27.3 MB | ~29 ms |
+
+*measured on the sandbox machine, 80 zones; your hardware will differ.
+
+- **max** is the exact average of the zone (the "one area, one big patch" behaviour).
+- **high/medium/low** copy 64/32/16 px patches centred in the zone's quarters, so every part of the zone still
+  contributes while far fewer pixels are read and mapped each frame.
+- **Staging** is shelf-packed (each zone gets exactly its own cell size) with a 32 MB budget; if a layout exceeds it
+  the patch size halves (and `max` falls back to a spread grid).
+
+This replaced a fixed 64 px tile per zone, which centre-cropped every zone to 64x64 px - a 507x97 zone only ever
+sampled its middle 64x64, which is why a window edge crossing that crop flipped an LED between full blue and full
+yellow.
+
+What is sampled is visible two ways:
+
+```
+[zones] quality high: 64 px patches, up to 2x2 per zone, staging 1024x1032 (8.1 MB)
+GET /api/quality          # current level + available levels
+GET /api/zone-sampling    # per zone: pixel rect, grid, patch size, coverage, whole
+```
+
+A caveat that is geometry, not sampling: when the thing moving across the screen is **larger than the zone**, the
+zone goes from uncovered to fully covered in one step, so a 500 px tall window crossing a 97 px tall zone looks
+binary. The LED is the average over its zone - to get a soft transition, the zone has to be large relative to the
+object.
+
+## Averaging is in display space
+
+The average for a zone is taken on **tone-mapped, sRGB-encoded values**, not on linear light. Linear-light
+averaging is the physically correct thing to do with radiance, but it lets a bright area dominate a dark one well
+beyond its share: 10% of a bright yellow window over 90% dark teal averages to roughly a third of the way to
+yellow after sRGB encoding - the colour appears to chase a log curve as the window enters the zone. Averaging the
+encoded values makes the colour move in proportion to the covered fraction: a true visual average.
+
+`GET /api/avgtest?f=0.1` exercises it on a synthetic tile (fraction `f` bright yellow, the rest dark teal, in
+scRGB FP16) and reports the RGB the pipeline will send next to the expected linear blend:
+
+```
+f=0     result=(0,89,89)      expected=(0,89,89)
+f=0.1   result=(23,103,83)    expected=(26,104,83)
+f=0.25  result=(62,126,73)    expected=(64,126,73)
+f=0.5   result=(125,164,57)   expected=(128,163,58)
+f=0.75  result=(188,202,41)   expected=(191,200,42)
+```
+
+The small shortfall at high coverage is the highlight tone-map knee, not averaging.
 
 ## Known limitations
 

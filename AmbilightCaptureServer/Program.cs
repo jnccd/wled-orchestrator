@@ -61,6 +61,10 @@ else if (averager.Transfer != TransferFunction.Linear)
 
 var settings = SettingsStore.Load();
 
+// Sampling quality is a property of the DDA source; it is read every frame, so changes apply immediately.
+if (source is DdaFrameSource ddaSource)
+    ddaSource.Quality = settings.Quality;
+
 // CLI wins over the persisted target, so a one-off test can point elsewhere without editing the file.
 if (options.WledHost is not null)
 {
@@ -181,6 +185,24 @@ app.MapGet("/api/screen", () =>
 });
 
 app.MapGet("/api/health", () => Results.Json(pipeline.GetHealth()));
+
+// What each zone is actually sampled from (pixel rect, copied size, patch count). Lets the editor's rectangle be
+// compared with the sampling: if a zone is copied whole, a small object cannot flip its LED unless it covers most
+// of the zone; if `patches` is 4, the zone is sampled at four spread points instead.
+app.MapGet("/api/zone-sampling", () =>
+{
+    if (source is not DdaFrameSource dda)
+        return Results.Json(new { available = false, backend = source.Name });
+
+    var (stagingW, stagingH) = dda.CellSize;
+    return Results.Json(new
+    {
+        available = true,
+        screen = new[] { source.Width, source.Height },
+        stagingPx = new[] { stagingW, stagingH },
+        zones = dda.GetZoneSampling(),
+    });
+});
 
 // Where the GPU memory goes: DXGI's own accounting for this process, plus the two textures we allocate.
 app.MapGet("/api/vram", () =>
@@ -381,6 +403,29 @@ app.MapPut("/api/color", (ColorSettings next) =>
     return Results.Accepted(value: next);
 });
 
+app.MapGet("/api/quality", () => Results.Json(new
+{
+    quality = settings.Quality,
+    available = source is DdaFrameSource,
+    levels = new[] { "low", "medium", "high", "max" },
+    restartRequired = false,
+}));
+
+app.MapPut("/api/quality", async (HttpRequest request) =>
+{
+    using var doc = await System.Text.Json.JsonDocument.ParseAsync(request.Body);
+    string? q = doc.RootElement.TryGetProperty("quality", out var el) ? el.GetString() : null;
+    q = q?.ToLowerInvariant();
+    if (q is not ("low" or "medium" or "high" or "max"))
+        return Results.BadRequest(new { error = "quality must be low, medium, high or max" });
+
+    settings.Quality = q;
+    SettingsStore.Save(settings);
+    if (source is DdaFrameSource dda)
+        dda.Quality = q;
+    return Results.Accepted(value: new { quality = q });
+});
+
 app.MapPut("/api/zones", (ZoneSet set) =>
 {
     pipeline.SetZones(set);
@@ -402,6 +447,61 @@ app.MapGet("/api/colors.bin", () =>
     }
 
     return Results.Bytes(buffer, "application/octet-stream");
+});
+
+// Averages a synthetic tile that is a fraction f bright yellow and the rest dark teal, in linear scRGB just like
+// the DDA surface, and reports the RGB the pipeline will send. Checks that the average is taken in display space:
+// the result should move in proportion to f (f=0.1 -> about 10% of the way from teal to yellow in sRGB).
+app.MapGet("/api/avgtest", (double f) =>
+{
+    const int w = 64, h = 64;
+    f = Math.Clamp(f, 0, 1);
+    int frac = (int)Math.Round(f * w);
+
+    static double ToLinear(double s) => s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+
+    // sRGB colours, converted to linear scRGB. 1.0 in scRGB is 80 nits and SDR white is 160 nits, so x2, and stored
+    // as half floats because the tile is declared Rgba16Float.
+    double white = 160.0 / 80.0;
+    double yr = ToLinear(1.0), yg = ToLinear(0.93), yb = ToLinear(0.1);
+    double tr = 0, tg = ToLinear(0.35), tb = ToLinear(0.35);
+
+    static ushort Half(double v) => BitConverter.HalfToUInt16Bits((Half)v);
+
+    var buf = new ushort[w * h * 4];
+    for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+    {
+        bool yellow = x < frac;
+        int i = (y * w + x) * 4;
+        buf[i] = Half((yellow ? yr : tr) * white);
+        buf[i + 1] = Half((yellow ? yg : tg) * white);
+        buf[i + 2] = Half((yellow ? yb : tb) * white);
+        buf[i + 3] = Half(1.0);
+    }
+
+    var testAverager = new ZoneAverager { Transfer = TransferFunction.Linear, HdrWhiteNits = 160 };
+    testAverager.ForceEncoding(FrameEncoding.Linear);
+
+    unsafe
+    {
+        fixed (ushort* p = buf)
+        {
+            var rgb = testAverager.AverageTile(
+                new FrameRef((byte*)p, w, h, w * 8, FrameFormat.Rgba16Float), new ShadowStats());
+            return Results.Json(new
+            {
+                fraction = f,
+                result = new[] { (int)rgb.R, (int)rgb.G, (int)rgb.B },
+                expected = new[]
+                {
+                    (int)Math.Round((1 - f) * 0 + f * 255),          // R: teal 0 -> yellow 255
+                    (int)Math.Round((1 - f) * 89 + f * 237),         // G: teal 0.35 -> yellow 0.93
+                    (int)Math.Round((1 - f) * 89 + f * 26),          // B: teal 0.35 -> yellow 0.10
+                },
+            });
+        }
+    }
 });
 
 app.MapGet("/api/colors", () =>

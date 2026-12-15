@@ -23,7 +23,15 @@ namespace AmbilightCaptureServer.Frames;
 /// </summary>
 public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSource
 {
-    const int TileSize = 64;
+    /// <summary>Largest patch copied for one sub-sample of a zone; bigger zones are sampled at several of these.</summary>
+    const int MaxPatch = 64;
+
+    /// <summary>
+    /// Ceiling for the whole tile staging texture. Zones are copied at full resolution when they fit; when the
+    /// largest zone is bigger than this allows, zones are reduced to a 2x2 grid of patches spread across the zone
+    /// (see <see cref="CopyZone"/>) instead of sampling one tiny crop of it.
+    /// </summary>
+    const long StagingBudgetBytes = 32L * 1024 * 1024;
 
     IDXGIFactory1? _factory;
     IDXGIAdapter1? _adapter;
@@ -35,8 +43,29 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
     ID3D11Texture2D? _staging;
 
     (int X, int Y, int W, int H, int CellX, int CellY)[] _tiles = [];
-    int _columns;
     int _stagingW, _stagingH;
+    string _layoutKey = "";
+
+    /// <summary>Pixel rect of each zone for the current surface, recomputed per frame.</summary>
+    (int X, int Y, int W, int H)[] _rects = [];
+
+    /// <summary>Per-zone sampling grid: patches across (gx, gy), each pw x ph pixels.</summary>
+    int[] _gx = [], _gy = [], _pw = [], _ph = [];
+
+    /// <summary>Patch size chosen for this layout (halved when needed to fit the staging budget).</summary>
+    int _patch = 64;
+
+    /// <summary>Largest grid per zone at the current quality ("max" uses a single patch).</summary>
+    int _gridCap = 2;
+
+    /// <summary>
+    /// Sampling quality: "low", "medium", "high" or "max". Read every frame, so changing it takes effect at the next
+    /// frame - the staging texture is rebuilt when its cell size changes.
+    /// </summary>
+    public string Quality { get; set; } = "high";
+
+    /// <summary>Staging cell size: the largest zone's pixel size, capped by <see cref="StagingBudgetBytes"/>.</summary>
+    int _cellW, _cellH;
 
     bool _frameHeld;
     bool _mapped;
@@ -224,10 +253,11 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
         }
     }
 
-    /// <summary>Creates the tile-grid staging texture once the zone count (and the surface format) are known.</summary>
-    void EnsureStaging(int zoneCount, uint sourceFormat)
+    /// <summary>Creates the tile staging texture once the layout, zone count and surface format are known.</summary>
+    void EnsureStaging(int zoneCount, uint sourceFormat, int stagingW, int stagingH, string layoutKey)
     {
-        if (_staging is not null && _tiles.Length == zoneCount && _sourceFormat == sourceFormat)
+        if (_staging is not null && _tiles.Length == zoneCount && _sourceFormat == sourceFormat
+            && _stagingW == stagingW && _stagingH == stagingH && _layoutKey == layoutKey)
             return;
 
         _sourceFormat = sourceFormat;
@@ -248,10 +278,17 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
             _ => TransferFunction.Srgb,
         };
 
-        _columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(zoneCount)));
-        int rows = Math.Max(1, (int)Math.Ceiling((double)zoneCount / _columns));
-        _stagingW = _columns * TileSize;
-        _stagingH = rows * TileSize;
+        _stagingW = Math.Max(1, stagingW);
+        _stagingH = Math.Max(1, stagingH);
+        _layoutKey = layoutKey;
+
+        // Say what is being sampled: quality, patch size, grid and staging cost.
+        string how = _patch == int.MaxValue
+            ? "one patch per zone (whole zone)"
+            : $"{_patch} px patches, up to {_gridCap}x{_gridCap} per zone";
+        Console.Error.WriteLine(
+            $"[zones] quality {Quality}: {how}, staging {_stagingW}x{_stagingH} " +
+            $"({_stagingW * _stagingH * (sourceFormat == (uint)Vortice.DXGI.Format.R16G16B16A16_Float ? 8 : 4) / 1048576.0:0.0} MB)");
 
         _staging?.Dispose();
         _staging = _device!.CreateTexture2D(new Texture2DDescription
@@ -330,7 +367,103 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
         {
             using ID3D11Texture2D texture = resource!.QueryInterface<ID3D11Texture2D>();
             var desc = texture.Description;
-            EnsureStaging(zones.Length, (uint)desc.Format);
+
+            int count = zones.Length;
+            if (_rects.Length != count)
+            {
+                _rects = new (int X, int Y, int W, int H)[count];
+                _gx = new int[count];
+                _gy = new int[count];
+                _pw = new int[count];
+                _ph = new int[count];
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                var r = zones[i].ToPixelRect((int)desc.Width, (int)desc.Height);
+                _rects[i] = r is null
+                    ? default
+                    : ((int)r.Value.X, (int)r.Value.Y, Math.Max(1, (int)r.Value.W), Math.Max(1, (int)r.Value.H));
+            }
+
+            // Sampling quality. Every level samples a grid spread evenly over each zone; they differ in how much of
+            // it is read:
+            //   low    16 px patches, up to 2x2 per zone
+            //   medium 32 px patches, up to 2x2
+            //   high   64 px patches, up to 2x2  (the previous behaviour)
+            //   max    one patch per zone = the whole zone at full resolution (the exact average)
+            // Patches sit at the centres of the zone's quarters, so the samples are spread out rather than
+            // concentrated in the middle. The staging texture is bounded at 32 MB; if a layout would exceed it the
+            // patch size halves until it fits.
+            int patch = Quality switch
+            {
+                "low" => 16,
+                "medium" => 32,
+                "max" => int.MaxValue,
+                _ => 64,
+            };
+            int gridCap = 2;
+
+            int bytesPerPixel = desc.Format == Vortice.DXGI.Format.R16G16B16A16_Float ? 8 : 4;
+
+            // Decide the sampling grid per zone, then pack the zones' own cell sizes into shelves (row by row), so a
+            // layout mixing 507x97 side zones with 172x192 top zones does not pay for a 507x192 cell for every zone.
+            // Patch size halves until the staging texture fits its budget.
+            int stagingW = 1, stagingH = 1;
+            int maxStagedW = 1;
+            while (true)
+            {
+                long area = 0;
+                maxStagedW = 1;
+                for (int i = 0; i < count; i++)
+                {
+                    var r = _rects[i];
+                    if (r.W == 0)
+                    {
+                        _gx[i] = _gy[i] = _pw[i] = _ph[i] = 0;
+                        continue;
+                    }
+
+                    int gx = Math.Clamp((r.W + patch - 1) / patch, 1, gridCap);
+                    int gy = Math.Clamp((r.H + patch - 1) / patch, 1, gridCap);
+                    int pw = Math.Min(patch, (r.W + gx - 1) / gx);
+                    int ph = Math.Min(patch, (r.H + gy - 1) / gy);
+                    _gx[i] = gx;
+                    _gy[i] = gy;
+                    _pw[i] = pw;
+                    _ph[i] = ph;
+                    area += (long)gx * pw * gy * ph;
+                    maxStagedW = Math.Max(maxStagedW, gx * pw);
+                }
+
+                // ~10% slack for unused shelf ends.
+                long bytes = (long)(area * 1.1) * bytesPerPixel;
+                if (bytes <= StagingBudgetBytes || patch <= 8)
+                    break;
+
+                if (patch == int.MaxValue)
+                {
+                    // "max" does not fit the budget for this layout: fall back to a spread grid.
+                    patch = 64;
+                    gridCap = 4;
+                }
+                else
+                {
+                    patch /= 2;
+                }
+            }
+
+            _patch = patch;
+            _gridCap = gridCap;
+
+            // Shelf packing pass 1: how big is the staging texture?
+            int rowWidth = Math.Clamp(Math.Max(1024, maxStagedW), 1, 8192);
+            stagingW = PackShelves(count, rowWidth, out stagingH, assignCells: false);
+
+            EnsureStaging(count, (uint)desc.Format, stagingW, stagingH, $"{Quality}|{_patch}|{_gridCap}");
+
+            // Shelf packing pass 2: the cell coordinates the copies write into.
+            PackShelves(count, rowWidth, out _, assignCells: true);
 
             // Only the pointer moved: no new desktop image. Dropping these is the flicker fix.
             if (info.LastPresentTime == 0)
@@ -339,28 +472,14 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
                 return false;
             }
 
-            for (int i = 0; i < zones.Length; i++)
+            for (int i = 0; i < count; i++)
             {
-                int cellX = (i % _columns) * TileSize;
-                int cellY = (i / _columns) * TileSize;
-                var rect = zones[i].ToPixelRect((int)desc.Width, (int)desc.Height);
-                if (rect is null)
-                {
-                    _tiles[i] = (0, 0, 0, 0, cellX, cellY);
+                var rect = _rects[i];
+                if (rect.W == 0)
                     continue;
-                }
 
-                int w = Math.Clamp((int)rect.Value.W, 1, TileSize);
-                int h = Math.Clamp((int)rect.Value.H, 1, TileSize);
-                int x = Math.Clamp((int)rect.Value.X + ((int)rect.Value.W - w) / 2, 0, (int)desc.Width - w);
-                int y = Math.Clamp((int)rect.Value.Y + ((int)rect.Value.H - h) / 2, 0, (int)desc.Height - h);
-
-                _context!.CopySubresourceRegion(
-                    _staging!, 0u, (uint)cellX, (uint)cellY, 0u,
-                    texture, 0u,
-                    new Box { Left = x, Top = y, Front = 0, Right = x + w, Bottom = y + h, Back = 1 });
-
-                _tiles[i] = (x, y, w, h, cellX, cellY);
+                var tile = _tiles[i];
+                CopyZone(texture, desc, i, rect, tile.CellX, tile.CellY);
             }
 
             if (_previewRequested)
@@ -380,6 +499,112 @@ public sealed unsafe class DdaFrameSource : IFrameSource, IRecoverableFrameSourc
         {
             if (!_mapped)
                 EndFrameCore();
+        }
+    }
+
+    /// <summary>
+    /// Copies one zone into its cell of the staging texture as a grid of patches spread across the zone.
+    ///
+    /// The patches are centred in the zone's sub-cells, so the whole rectangle contributes to the average. A zone
+    /// that fits in one patch is copied whole.
+    /// </summary>
+    void CopyZone(ID3D11Texture2D texture, Texture2DDescription desc, int index, (int X, int Y, int W, int H) rect,
+        int cellX, int cellY)
+    {
+        int gx = _gx[index], gy = _gy[index], pw = _pw[index], ph = _ph[index];
+        if (gx == 0 || gy == 0)
+        {
+            _tiles[index] = (0, 0, 0, 0, cellX, cellY);
+            return;
+        }
+
+        for (int iy = 0; iy < gy; iy++)
+        {
+            int sy = gy == 1 ? rect.Y : rect.Y + (int)((iy + 0.5) * rect.H / gy) - ph / 2;
+            sy = Math.Clamp(sy, 0, (int)desc.Height - ph);
+
+            for (int ix = 0; ix < gx; ix++)
+            {
+                int sx = gx == 1 ? rect.X : rect.X + (int)((ix + 0.5) * rect.W / gx) - pw / 2;
+                sx = Math.Clamp(sx, 0, (int)desc.Width - pw);
+
+                _context!.CopySubresourceRegion(
+                    _staging!, 0u, (uint)(cellX + ix * pw), (uint)(cellY + iy * ph), 0u,
+                    texture, 0u,
+                    new Box { Left = sx, Top = sy, Front = 0, Right = sx + pw, Bottom = sy + ph, Back = 1 });
+            }
+        }
+
+        _tiles[index] = (rect.X, rect.Y, gx * pw, gy * ph, cellX, cellY);
+    }
+
+    /// <summary>
+    /// Packs each zone's sampled cell (gx*pw by gy*ph) into shelves, row by row. Returns the used width; the total
+    /// height goes out through <paramref name="height"/>. With <paramref name="assignCells"/> the cell origin of
+    /// each zone is written into <see cref="_tiles"/>.
+    /// </summary>
+    int PackShelves(int count, int rowWidth, out int height, bool assignCells)
+    {
+        int x = 0, y = 0, rowHeight = 0, usedWidth = 1;
+        for (int i = 0; i < count; i++)
+        {
+            int w = _gx[i] * _pw[i];
+            int h = _gy[i] * _ph[i];
+            if (w == 0 || h == 0)
+            {
+                if (assignCells)
+                    _tiles[i] = (0, 0, 0, 0, 0, 0);
+                continue;
+            }
+
+            if (x > 0 && x + w > rowWidth)
+            {
+                x = 0;
+                y += rowHeight;
+                rowHeight = 0;
+            }
+
+            if (assignCells)
+                _tiles[i] = (0, 0, 0, 0, x, y);
+
+            x += w;
+            usedWidth = Math.Max(usedWidth, x);
+            rowHeight = Math.Max(rowHeight, h);
+        }
+
+        height = Math.Max(1, y + rowHeight);
+        return Math.Max(1, usedWidth);
+    }
+
+    /// <summary>Staging cell size in pixels (the largest zone, or the budget-scaled version of it).</summary>
+    public (int W, int H) CellSize => (_stagingW, _stagingH);
+
+    /// <summary>
+    /// What each zone is actually sampled from, for GET /api/zone-sampling: the zone's pixel rect, the size of what
+    /// was copied and how many patches it took. Checking this against the editor rectangle is the way to tell a
+    /// sampling problem from a zone being simply bigger than the thing moving across it.
+    /// </summary>
+    public IEnumerable<object> GetZoneSampling()
+    {
+        for (int i = 0; i < _rects.Length; i++)
+        {
+            var r = _rects[i];
+            var t = i < _tiles.Length ? _tiles[i] : default;
+            int gx = i < _gx.Length ? _gx[i] : 0;
+            int gy = i < _gy.Length ? _gy[i] : 0;
+            int pw = i < _pw.Length ? _pw[i] : 0;
+            int ph = i < _ph.Length ? _ph[i] : 0;
+
+            yield return new
+            {
+                zone = i,
+                zonePx = new[] { r.X, r.Y, r.W, r.H },
+                grid = new[] { gx, gy },
+                patchPx = new[] { pw, ph },
+                sampledPx = new[] { t.W, t.H },
+                coverage = r.W > 0 ? Math.Round((double)(gx * pw) * (gy * ph) / ((long)r.W * r.H), 3) : 0,
+                whole = r.W > 0 && gx * pw >= r.W && gy * ph >= r.H,
+            };
         }
     }
 
