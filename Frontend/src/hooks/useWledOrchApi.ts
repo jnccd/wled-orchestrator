@@ -99,6 +99,15 @@ export const putGroupCaptureServerUrl = (args: {
 export const deleteGroup = (args: { groupId: string }) =>
   apiClient.delete(`/state/groups/${args.groupId}`).then((res) => res.data);
 
+// Copies the groups settings (theme, theme stash, source, capture server) into a new group; the
+// segments are physical and stay with the original. Resolves to the new group's id.
+export const duplicateGroup = (args: { groupId: string }) =>
+  apiClient
+    .post<unknown, { data: string }>(
+      `/state/groups/${args.groupId}/duplicate`
+    )
+    .then((res) => res.data);
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const setGroupTheme = (args: { groupId: string; newTheme: any }) => {
   // Clearing the theme sends an explicit JSON null body (the server accepts null to remove the theme).

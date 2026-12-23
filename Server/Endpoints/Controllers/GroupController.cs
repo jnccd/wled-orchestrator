@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Server.Helper;
@@ -37,6 +38,46 @@ public class GroupController : ControllerBase
         }
 
         return Results.NoContent();
+    }
+
+    /// <summary>
+    /// Duplicates a group: its settings (theme, theme stash, source, capture server, display color) are
+    /// deep copied, but not its segments. Segments are physical WLED ranges and can only be driven by
+    /// one group, so the copy starts empty; segments can be moved to it afterwards.
+    /// </summary>
+    /// <returns>The new group's id.</returns>
+    [HttpPost("{groupId}/duplicate")]
+    [ProducesResponseType(typeof(string), 200)]
+    public IResult DuplicateGroup(
+        [FromServices] DataStoreService dataStore,
+        [Required] string groupId)
+    {
+        lock (dataStore.lockject)
+        {
+            if (!Guid.TryParse(groupId, out Guid groupGuid))
+                return Results.BadRequest("Wrong Guid!");
+            var group = dataStore.Data.Groups.FirstOrDefault(x => x.Id == groupGuid);
+            if (group == null)
+                return Results.NotFound("The GroupId was not found in any groups!");
+
+            var copy = new LedSegmentGroup(
+                GetCopyName(group.Name, dataStore.Data.Groups),
+                [],
+                DeepCloneTheme(group.Theme),
+                group.DisplayColor)
+            {
+                Source = group.Source,
+                CaptureServerUrl = group.CaptureServerUrl,
+                ThemeStash = group.ThemeStash.ToDictionary(x => x.Key, x => DeepCloneTheme(x.Value)!),
+            };
+
+            // Right after the original, so the copy shows up next to it instead of at the end of the row.
+            dataStore.Data.Groups.Insert(dataStore.Data.Groups.IndexOf(group) + 1, copy);
+
+            dataStore.Save();
+
+            return Results.Json(copy.Id.ToString());
+        }
     }
 
     [HttpPut("{groupId}/name")]
@@ -295,4 +336,34 @@ public class GroupController : ControllerBase
         typeof(LedTheme).GetCustomAttributes<JsonDerivedTypeAttribute>()
             .FirstOrDefault(attr => attr.DerivedType == theme.GetType())?.TypeDiscriminator as string
         ?? theme.GetType().Name;
+
+    /// <summary>
+    /// Copy of a theme that shares no mutable state with the original (theme and modifier ids are fresh).
+    /// The theme types are polymorphic with per-type settings, so a JSON round trip is the deep copy that
+    /// keeps every derived property without listing the theme types by hand.
+    /// </summary>
+    static LedTheme? DeepCloneTheme(LedTheme? theme)
+    {
+        if (theme == null)
+            return null;
+
+        var json = JsonSerializer.Serialize(theme);
+        var clone = JsonSerializer.Deserialize<LedTheme>(json)
+            ?? throw new InvalidOperationException("Cloning the theme returned null.");
+
+        clone.Id = Guid.NewGuid();
+        foreach (var modifier in clone.Modifiers)
+            modifier.Id = Guid.NewGuid();
+
+        return clone;
+    }
+
+    static string GetCopyName(string name, IEnumerable<LedSegmentGroup> groups)
+    {
+        var taken = groups.Select(x => x.Name).ToHashSet();
+        var copyName = name + " (copy)";
+        for (var i = 2; taken.Contains(copyName); i++)
+            copyName = $"{name} (copy {i})";
+        return copyName;
+    }
 }

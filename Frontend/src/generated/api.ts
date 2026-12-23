@@ -16,6 +16,9 @@ export interface paths {
   "/state/groups/{groupId}": {
     delete: operations["Group_DeleteGroup"];
   };
+  "/state/groups/{groupId}/duplicate": {
+    post: operations["Group_DuplicateGroup"];
+  };
   "/state/groups/{groupId}/name": {
     put: operations["Group_Rename"];
   };
@@ -255,6 +258,20 @@ export interface operations {
       200: {
         content: {
           "application/octet-stream": string;
+        };
+      };
+    };
+  };
+  Group_DuplicateGroup: {
+    parameters: {
+      path: {
+        groupId: string;
+      };
+    };
+    responses: {
+      200: {
+        content: {
+          "application/json": string;
         };
       };
     };

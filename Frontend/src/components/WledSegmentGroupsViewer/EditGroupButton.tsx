@@ -12,11 +12,13 @@ import React from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   deleteGroup,
+  duplicateGroup,
   LedSegmentGroup,
   renameGroup,
   wledOrchStateQueryKey,
 } from "../../hooks/useWledOrchApi";
 import { AxiosError } from "axios";
+import { useSelectedGroupStore } from "../../hooks/useLocalStore";
 
 interface Props {
   group: LedSegmentGroup;
@@ -40,6 +42,24 @@ const EditGroupButton = ({ group }: Props) => {
       queryClient.invalidateQueries({ queryKey: [wledOrchStateQueryKey] });
     },
   });
+  const duplicateGroupMutation = useMutation({
+    mutationFn: duplicateGroup,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: [wledOrchStateQueryKey] });
+    },
+  });
+  const selectedGroupStore = useSelectedGroupStore();
+
+  const showError = (error: unknown) => {
+    toast.closeAll();
+    toast({
+      title: ((error as AxiosError).response?.data as string) ?? "Error!",
+      status: "error",
+      position: "top",
+      variant: "left-accent",
+      isClosable: true,
+    });
+  };
 
   const inputSubmit = (newName: string, onClose: () => void) => {
     if (!group || !group.id) {
@@ -87,32 +107,45 @@ const EditGroupButton = ({ group }: Props) => {
               </Button>
             </HStack>
             <Divider marginY={2} width="90%" marginX="auto" opacity={1} />
-            <Button
-              colorScheme="red"
-              onClick={() =>
-                deleteGroupMutation.mutate(
-                  {
-                    groupId: group.id ?? "",
-                  },
-                  {
-                    onError: (error) => {
-                      toast.closeAll();
-                      toast({
-                        title:
-                          ((error as AxiosError).response?.data as string) ??
-                          "Error!",
-                        status: "error",
-                        position: "top",
-                        variant: "left-accent",
-                        isClosable: true,
-                      });
+            <HStack width="100%" spacing={2}>
+              <Button
+                flex={1}
+                isLoading={duplicateGroupMutation.isPending}
+                onClick={() =>
+                  duplicateGroupMutation.mutate(
+                    {
+                      groupId: group.id ?? "",
                     },
-                  }
-                )
-              }
-            >
-              Delete
-            </Button>
+                    {
+                      onError: showError,
+                      onSuccess: (newGroupId) => {
+                        // Jump to the copy so its settings can be changed right away.
+                        if (newGroupId) selectedGroupStore.selectNew(newGroupId);
+                        onClose();
+                      },
+                    }
+                  )
+                }
+              >
+                Duplicate
+              </Button>
+              <Button
+                flex={1}
+                colorScheme="red"
+                onClick={() =>
+                  deleteGroupMutation.mutate(
+                    {
+                      groupId: group.id ?? "",
+                    },
+                    {
+                      onError: showError,
+                    }
+                  )
+                }
+              >
+                Delete
+              </Button>
+            </HStack>
           </VStack>
         );
       }}
